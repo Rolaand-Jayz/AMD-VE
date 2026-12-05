@@ -1260,6 +1260,17 @@ void parallelForRows(int rowCount, int workWidth, Fn&& fn) {
     }
 }
 
+// parallelForRows for a flat array: fn(begin, end) over [0, count).
+template <typename Fn>
+void parallelForRange(std::size_t count, Fn&& fn) {
+    constexpr std::size_t kChunk = 4096u;
+    const std::size_t chunks = (count + kChunk - 1u) / kChunk;
+    parallelForRows(static_cast<int>(chunks), static_cast<int>(kChunk), [&](int beginChunk, int endChunk) {
+        fn(static_cast<std::size_t>(beginChunk) * kChunk,
+           std::min(static_cast<std::size_t>(endChunk) * kChunk, count));
+    });
+}
+
 std::vector<int> buildTileStarts(int fullExtent, int tileExtent, int overlap);
 
 int chooseAdaptiveTileBatch(int frameWidth,
@@ -2926,12 +2937,23 @@ void normalizeDepthMap(std::vector<float>& depth,
                        std::optional<double>& emaMax) {
     double frameMin = std::numeric_limits<double>::infinity();
     double frameMax = -std::numeric_limits<double>::infinity();
-    for (float value : depth) {
-        if (!std::isfinite(value)) {
-            continue;
-        }
-        frameMin = std::min(frameMin, static_cast<double>(value));
-        frameMax = std::max(frameMax, static_cast<double>(value));
+    {
+        std::mutex rangeMutex;
+        parallelForRange(depth.size(), [&](std::size_t begin, std::size_t end) {
+            double localMin = std::numeric_limits<double>::infinity();
+            double localMax = -std::numeric_limits<double>::infinity();
+            for (std::size_t i = begin; i < end; ++i) {
+                const float value = depth[i];
+                if (!std::isfinite(value)) {
+                    continue;
+                }
+                localMin = std::min(localMin, static_cast<double>(value));
+                localMax = std::max(localMax, static_cast<double>(value));
+            }
+            std::lock_guard<std::mutex> lock(rangeMutex);
+            frameMin = std::min(frameMin, localMin);
+            frameMax = std::max(frameMax, localMax);
+        });
     }
     if (!std::isfinite(frameMin) || !std::isfinite(frameMax)) {
         std::fill(depth.begin(), depth.end(), 0.5f);
@@ -2956,13 +2978,16 @@ void normalizeDepthMap(std::vector<float>& depth,
         maxValue = minValue + 1e-6;
     }
     const double invRange = 1.0 / (maxValue - minValue);
-    for (float& value : depth) {
-        if (!std::isfinite(value)) {
-            value = 0.5f;
-            continue;
+    parallelForRange(depth.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            float& value = depth[i];
+            if (!std::isfinite(value)) {
+                value = 0.5f;
+                continue;
+            }
+            value = static_cast<float>(clamp01((static_cast<double>(value) - minValue) * invRange));
         }
-        value = static_cast<float>(clamp01((static_cast<double>(value) - minValue) * invRange));
-    }
+    });
 }
 
 std::vector<float> gaussianBlurDepth(const std::vector<float>& input,
@@ -2974,83 +2999,147 @@ std::vector<float> gaussianBlurDepth(const std::vector<float>& input,
         {21, 31, 21},
     };
     std::vector<float> output(input.size(), 0.0f);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            double accum = 0.0;
-            for (int ky = -1; ky <= 1; ++ky) {
-                const int sy = std::clamp(y + ky, 0, height - 1);
-                for (int kx = -1; kx <= 1; ++kx) {
-                    const int sx = std::clamp(x + kx, 0, width - 1);
-                    accum += static_cast<double>(input[static_cast<std::size_t>(sy) * static_cast<std::size_t>(width)
-                                                       + static_cast<std::size_t>(sx)])
-                        * static_cast<double>(kKernel[ky + 1][kx + 1]);
-                }
+    // Edge pixels: taps clamped to the image.
+    const auto clampedPixel = [&](int x, int y) {
+        double accum = 0.0;
+        for (int ky = -1; ky <= 1; ++ky) {
+            const int sy = std::clamp(y + ky, 0, height - 1);
+            for (int kx = -1; kx <= 1; ++kx) {
+                const int sx = std::clamp(x + kx, 0, width - 1);
+                accum += static_cast<double>(input[static_cast<std::size_t>(sy) * static_cast<std::size_t>(width)
+                                                   + static_cast<std::size_t>(sx)])
+                    * static_cast<double>(kKernel[ky + 1][kx + 1]);
             }
-            output[static_cast<std::size_t>(y) * static_cast<std::size_t>(width)
-                   + static_cast<std::size_t>(x)] = static_cast<float>(accum / 256.0);
         }
-    }
+        return static_cast<float>(accum / 256.0);
+    };
+    parallelForRows(height, width, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            float* out = output.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+            if (y == 0 || y == height - 1 || width < 3) {
+                for (int x = 0; x < width; ++x) {
+                    out[x] = clampedPixel(x, y);
+                }
+                continue;
+            }
+            // Interior: the same nine taps in the same order, without clamps,
+            // so the compiler can vectorize across x.
+            const float* r0 = input.data() + static_cast<std::size_t>(y - 1) * static_cast<std::size_t>(width);
+            const float* r1 = r0 + width;
+            const float* r2 = r1 + width;
+            out[0] = clampedPixel(0, y);
+            for (int x = 1; x < width - 1; ++x) {
+                double accum = 0.0;
+                accum += static_cast<double>(r0[x - 1]) * static_cast<double>(kKernel[0][0]);
+                accum += static_cast<double>(r0[x]) * static_cast<double>(kKernel[0][1]);
+                accum += static_cast<double>(r0[x + 1]) * static_cast<double>(kKernel[0][2]);
+                accum += static_cast<double>(r1[x - 1]) * static_cast<double>(kKernel[1][0]);
+                accum += static_cast<double>(r1[x]) * static_cast<double>(kKernel[1][1]);
+                accum += static_cast<double>(r1[x + 1]) * static_cast<double>(kKernel[1][2]);
+                accum += static_cast<double>(r2[x - 1]) * static_cast<double>(kKernel[2][0]);
+                accum += static_cast<double>(r2[x]) * static_cast<double>(kKernel[2][1]);
+                accum += static_cast<double>(r2[x + 1]) * static_cast<double>(kKernel[2][2]);
+                out[x] = static_cast<float>(accum / 256.0);
+            }
+            out[width - 1] = clampedPixel(width - 1, y);
+        }
+    });
     return output;
 }
 
+// Window maximum (never below 0) over (2*radiusX+1) x (2*radiusY+1) pixels,
+// taps clamped to the image. A window maximum is the horizontal maximum of
+// the per-column vertical maxima, so each row takes two simple passes.
 std::vector<float> maxFilterDepth(const std::vector<float>& input,
                                   int width,
                                   int height,
                                   int radiusX,
                                   int radiusY) {
     std::vector<float> output(input.size(), 0.0f);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            float value = 0.0f;
+    parallelForRows(height, width, [&](int beginRow, int endRow) {
+        const auto w = static_cast<std::size_t>(width);
+        std::vector<float> column(w);
+        for (int y = beginRow; y < endRow; ++y) {
+            std::fill(column.begin(), column.end(), 0.0f);
             for (int ky = -radiusY; ky <= radiusY; ++ky) {
                 const int sy = std::clamp(y + ky, 0, height - 1);
-                for (int kx = -radiusX; kx <= radiusX; ++kx) {
-                    const int sx = std::clamp(x + kx, 0, width - 1);
-                    value = std::max(
-                        value,
-                        input[static_cast<std::size_t>(sy) * static_cast<std::size_t>(width)
-                              + static_cast<std::size_t>(sx)]);
+                const float* row = input.data() + static_cast<std::size_t>(sy) * w;
+                for (std::size_t x = 0; x < w; ++x) {
+                    column[x] = std::max(column[x], row[x]);
                 }
             }
-            output[static_cast<std::size_t>(y) * static_cast<std::size_t>(width)
-                   + static_cast<std::size_t>(x)] = value;
+            float* out = output.data() + static_cast<std::size_t>(y) * w;
+            for (int kx = -radiusX; kx <= radiusX; ++kx) {
+                // Columns whose tap x + kx falls inside the image.
+                // (an image narrower than the window has none on one side).
+                const int first = std::min(width, std::max(0, -kx));
+                const int last = std::max(first, std::min(width, width - kx));
+                for (int x = 0; x < first; ++x) {
+                    out[x] = std::max(out[x], column[0]);
+                }
+                for (int x = first; x < last; ++x) {
+                    out[x] = std::max(out[x], column[static_cast<std::size_t>(x + kx)]);
+                }
+                for (int x = last; x < width; ++x) {
+                    out[x] = std::max(out[x], column[w - 1u]);
+                }
+            }
         }
-    }
+    });
     return output;
 }
 
+// Per pixel: (max - min) of its 3x3 neighbourhood, rescaled to 0..1 over the
+// whole map. Min and max are taken per column first, then across columns.
 std::vector<float> computeDepthEdgeWeights(const std::vector<float>& input,
                                            int width,
                                            int height) {
     std::vector<float> weights(input.size(), 0.0f);
     float globalMin = std::numeric_limits<float>::infinity();
     float globalMax = -std::numeric_limits<float>::infinity();
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            float localMin = std::numeric_limits<float>::infinity();
-            float localMax = -std::numeric_limits<float>::infinity();
-            for (int ky = -1; ky <= 1; ++ky) {
-                const int sy = std::clamp(y + ky, 0, height - 1);
-                for (int kx = -1; kx <= 1; ++kx) {
-                    const int sx = std::clamp(x + kx, 0, width - 1);
-                    const float value =
-                        input[static_cast<std::size_t>(sy) * static_cast<std::size_t>(width)
-                              + static_cast<std::size_t>(sx)];
-                    localMin = std::min(localMin, value);
-                    localMax = std::max(localMax, value);
-                }
+    std::mutex rangeMutex;
+    parallelForRows(height, width, [&](int beginRow, int endRow) {
+        const auto w = static_cast<std::size_t>(width);
+        std::vector<float> columnMin(w);
+        std::vector<float> columnMax(w);
+        float bandMin = std::numeric_limits<float>::infinity();
+        float bandMax = -std::numeric_limits<float>::infinity();
+        for (int y = beginRow; y < endRow; ++y) {
+            const float* r0 = input.data() + static_cast<std::size_t>(std::max(y - 1, 0)) * w;
+            const float* r1 = input.data() + static_cast<std::size_t>(y) * w;
+            const float* r2 = input.data() + static_cast<std::size_t>(std::min(y + 1, height - 1)) * w;
+            for (std::size_t x = 0; x < w; ++x) {
+                columnMin[x] = std::min(std::min(r0[x], r1[x]), r2[x]);
+                columnMax[x] = std::max(std::max(r0[x], r1[x]), r2[x]);
             }
-            const float range = localMax - localMin;
-            weights[static_cast<std::size_t>(y) * static_cast<std::size_t>(width)
-                    + static_cast<std::size_t>(x)] = range;
-            globalMin = std::min(globalMin, range);
-            globalMax = std::max(globalMax, range);
+            float* out = weights.data() + static_cast<std::size_t>(y) * w;
+            const auto rangeAt = [&](std::size_t left, std::size_t mid, std::size_t right) {
+                const float localMin = std::min(std::min(columnMin[left], columnMin[mid]), columnMin[right]);
+                const float localMax = std::max(std::max(columnMax[left], columnMax[mid]), columnMax[right]);
+                return localMax - localMin;
+            };
+            out[0] = rangeAt(0u, 0u, std::min<std::size_t>(1u, w - 1u));
+            for (std::size_t x = 1; x + 1u < w; ++x) {
+                out[x] = rangeAt(x - 1u, x, x + 1u);
+            }
+            if (w > 1u) {
+                out[w - 1u] = rangeAt(w - 2u, w - 1u, w - 1u);
+            }
+            for (std::size_t x = 0; x < w; ++x) {
+                bandMin = std::min(bandMin, out[x]);
+                bandMax = std::max(bandMax, out[x]);
+            }
         }
-    }
+        std::lock_guard<std::mutex> lock(rangeMutex);
+        globalMin = std::min(globalMin, bandMin);
+        globalMax = std::max(globalMax, bandMax);
+    });
     const float denom = std::max(globalMax - globalMin, 1e-6f);
-    for (float& value : weights) {
-        value = std::clamp((value - globalMin) / denom, 0.0f, 1.0f);
-    }
+    parallelForRange(weights.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            weights[i] = std::clamp((weights[i] - globalMin) / denom, 0.0f, 1.0f);
+        }
+    });
     return weights;
 }
 
@@ -3062,9 +3151,11 @@ void applyDepthEdgeBlend(std::vector<float>& depth,
     const std::vector<float> weights = computeDepthEdgeWeights(depth, width, height);
     const std::vector<float> blurred = gaussianBlurDepth(depth, width, height);
     const std::vector<float> dilated = maxFilterDepth(blurred, width, height, radiusX, radiusY);
-    for (std::size_t i = 0; i < depth.size(); ++i) {
-        depth[i] = std::clamp(depth[i] * (1.0f - weights[i]) + dilated[i] * weights[i], 0.0f, 1.0f);
-    }
+    parallelForRange(depth.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            depth[i] = std::clamp(depth[i] * (1.0f - weights[i]) + dilated[i] * weights[i], 0.0f, 1.0f);
+        }
+    });
 }
 
 void postprocessDepthMap(std::vector<float>& depth,
@@ -3076,9 +3167,11 @@ void postprocessDepthMap(std::vector<float>& depth,
     normalizeDepthMap(depth, config.emaNormalize, config.emaDecay, emaMin, emaMax);
     const std::string mapperName = resolveStereoMapperName(config);
     const MapperFn mapperFn = resolveMapperFunction(mapperName);
-    for (float& value : depth) {
-        value = static_cast<float>(clamp01(mapperFn(static_cast<double>(value))));
-    }
+    parallelForRange(depth.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            depth[i] = static_cast<float>(clamp01(mapperFn(static_cast<double>(depth[i]))));
+        }
+    });
 
     if (config.depthAa) {
         applyDepthEdgeBlend(depth, width, height, 1, 1);
@@ -3321,62 +3414,34 @@ StereoRgbImage composeSideBySide(const StereoRgbImage& leftEye,
     StereoRgbImage out = makeRgbImage(leftEye.width + rightEye.width, leftEye.height);
     const StereoRgbImage& a = reverse ? rightEye : leftEye;
     const StereoRgbImage& b = reverse ? leftEye : rightEye;
-    for (int y = 0; y < out.height; ++y) {
-        for (int x = 0; x < a.width; ++x) {
-            const std::size_t srcIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(a.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            const std::size_t dstIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(out.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            out.pixels[dstIdx + 0u] = a.pixels[srcIdx + 0u];
-            out.pixels[dstIdx + 1u] = a.pixels[srcIdx + 1u];
-            out.pixels[dstIdx + 2u] = a.pixels[srcIdx + 2u];
+    const std::size_t aRowBytes = static_cast<std::size_t>(a.width) * 3u;
+    const std::size_t bRowBytes = static_cast<std::size_t>(b.width) * 3u;
+    const std::size_t outRowBytes = aRowBytes + bRowBytes;
+    parallelForRows(out.height, out.width, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            const auto row = static_cast<std::size_t>(y);
+            std::uint8_t* dst = out.pixels.data() + row * outRowBytes;
+            std::memcpy(dst, a.pixels.data() + row * aRowBytes, aRowBytes);
+            std::memcpy(dst + aRowBytes, b.pixels.data() + row * bRowBytes, bRowBytes);
         }
-        for (int x = 0; x < b.width; ++x) {
-            const std::size_t srcIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(b.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            const std::size_t dstIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(out.width)
-                 + static_cast<std::size_t>(x + a.width)) * 3u;
-            out.pixels[dstIdx + 0u] = b.pixels[srcIdx + 0u];
-            out.pixels[dstIdx + 1u] = b.pixels[srcIdx + 1u];
-            out.pixels[dstIdx + 2u] = b.pixels[srcIdx + 2u];
-        }
-    }
+    });
     return out;
 }
 
 StereoRgbImage composeTopBottom(const StereoRgbImage& topEye,
                                 const StereoRgbImage& bottomEye) {
     StereoRgbImage out = makeRgbImage(topEye.width, topEye.height + bottomEye.height);
-    for (int y = 0; y < topEye.height; ++y) {
-        for (int x = 0; x < topEye.width; ++x) {
-            const std::size_t srcIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(topEye.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            const std::size_t dstIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(out.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            out.pixels[dstIdx + 0u] = topEye.pixels[srcIdx + 0u];
-            out.pixels[dstIdx + 1u] = topEye.pixels[srcIdx + 1u];
-            out.pixels[dstIdx + 2u] = topEye.pixels[srcIdx + 2u];
+    const std::size_t rowBytes = static_cast<std::size_t>(out.width) * 3u;
+    const std::size_t topBytes = static_cast<std::size_t>(topEye.height) * rowBytes;
+    parallelForRows(out.height, out.width, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            const auto row = static_cast<std::size_t>(y);
+            const std::uint8_t* src = y < topEye.height
+                ? topEye.pixels.data() + row * rowBytes
+                : bottomEye.pixels.data() + (row * rowBytes - topBytes);
+            std::memcpy(out.pixels.data() + row * rowBytes, src, rowBytes);
         }
-    }
-    for (int y = 0; y < bottomEye.height; ++y) {
-        for (int x = 0; x < bottomEye.width; ++x) {
-            const std::size_t srcIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(bottomEye.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            const std::size_t dstIdx =
-                (static_cast<std::size_t>(y + topEye.height) * static_cast<std::size_t>(out.width)
-                 + static_cast<std::size_t>(x)) * 3u;
-            out.pixels[dstIdx + 0u] = bottomEye.pixels[srcIdx + 0u];
-            out.pixels[dstIdx + 1u] = bottomEye.pixels[srcIdx + 1u];
-            out.pixels[dstIdx + 2u] = bottomEye.pixels[srcIdx + 2u];
-        }
-    }
+    });
     return out;
 }
 
