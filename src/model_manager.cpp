@@ -1229,14 +1229,11 @@ std::string defaultMiGraphXEnableNhwc(MiGraphXCompileProfile profile) {
     return "0";
 }
 
-std::string defaultMiGraphXEnableCk(MiGraphXCompileProfile profile) {
-    switch (profile) {
-        case MiGraphXCompileProfile::Balanced:
-        case MiGraphXCompileProfile::Exhaustive:
-            return "1";
-        case MiGraphXCompileProfile::Fast:
-            return "0";
-    }
+// CK GEMMs stay off for every profile: ROCm 10.2's MIGraphX leaves
+// uncompiled gpu::ck_gemm instructions in CK-enabled programs, which then fail
+// at eval ("Not computable: gpu::ck_gemm"). MIGRAPHX_ENABLE_CK=1 opts back in.
+// Keep in sync with defaultMiGraphXEnableCkForProfile() in migraphx_backend.cpp.
+std::string defaultMiGraphXEnableCk(MiGraphXCompileProfile /*profile*/) {
     return "0";
 }
 
@@ -2619,7 +2616,13 @@ bool ModelManager::startDownload(const std::string& modelId,
             return false;
         }
         if (m.entry.downloadUrl.empty()) {
-            error = "Model has no download URL (built-in / parametric).";
+            if (m.entry.filename.empty()) {
+                error = "Model has no download URL (built-in / parametric).";
+            } else {
+                error = "Model has no public download. Build " + m.entry.filename +
+                        " as described in its description and place it at:\n  " +
+                        (impl_->downloadedDir() / m.entry.filename).string();
+            }
             return false;
         }
         if (!validateDownloadSpecification(m.entry, error)) {

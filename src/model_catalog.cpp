@@ -822,6 +822,55 @@ static const std::vector<ModelEntry> kCatalog = {
         /* migraphxCompileWidth */ 0,
         /* migraphxCompileHeight */ 0
     },
+    {
+        /* id          */ "depth-anything-3-mono-large",
+        /* displayName */ "Depth Anything 3 Mono Large (2D -> 3D depth, ONNX, best quality)",
+        /* stage       */ StageKind::Stereo3D,
+        /* format      */ ModelFormat::Onnx,
+        /* precision   */ ModelPrecision::Fp16,
+        /* scale       */ 1,
+        /* fpsMul      */ 1.0,
+        // Community export of depth-anything/DA3MONO-LARGE (Apache-2.0). The
+        // single-resolution graph is used because MiGraphX cannot parse the
+        // multi-resolution build's If-based size dispatch. The output is
+        // already disparity (near = high) with the sky head composited.
+        /* downloadUrl */ "https://huggingface.co/Jens-Duttke/Depth-Anything-3-MONO-ONNX/resolve/main/coreml/da-v3-mono-large_fp16_opset21_1036_coreml.onnx",
+        /* filename    */ "depth-anything-3-mono-large-1036.onnx",
+        /* dlUrlAux    */ "",
+        /* filenameAux */ "",
+        /* description */ "Depth Anything 3 Mono Large (Apache-2.0). Most accurate depth in the catalog, with clean sky separation; runs at a fixed 1036x1036 and is several times slower than Depth Anything V2 Small.",
+        /* isDefault   */ false,
+        /* minVram     */ 4096,
+        /* archiveSubPath */ "",
+        /* archiveSubPathAux */ "",
+        /* migraphxCompileWidth */ 1036,
+        /* migraphxCompileHeight */ 1036
+    },
+    {
+        /* id          */ "depth-anything-3-small",
+        /* displayName */ "Depth Anything 3 Small (2D -> 3D depth, ONNX, locally exported)",
+        /* stage       */ StageKind::Stereo3D,
+        /* format      */ ModelFormat::Onnx,
+        /* precision   */ ModelPrecision::Fp32,
+        /* scale       */ 1,
+        /* fpsMul      */ 1.0,
+        // depth-anything/DA3-SMALL (Apache-2.0). The published ONNX builds are
+        // any-view graphs MiGraphX cannot parse, so there is no download: the
+        // file is produced from the official weights by
+        // tools/da3_export/export_da3_small_onnx.py as a static single-view
+        // graph whose output is disparity (1 / depth, near = high).
+        /* downloadUrl */ "",
+        /* filename    */ "depth-anything-3-small-392x700.onnx",
+        /* dlUrlAux    */ "",
+        /* filenameAux */ "",
+        /* description */ "Depth Anything 3 Small (Apache-2.0), exported locally with tools/da3_export/export_da3_small_onnx.py. Newer than Depth Anything V2 Small at a similar size; runs at a fixed 700x392 (16:9).",
+        /* isDefault   */ false,
+        /* minVram     */ 2048,
+        /* archiveSubPath */ "",
+        /* archiveSubPathAux */ "",
+        /* migraphxCompileWidth */ 700,
+        /* migraphxCompileHeight */ 392
+    },
 
     // ════════════════════════════════════════════════════════════
     // Interpolate (Frame Interpolation)

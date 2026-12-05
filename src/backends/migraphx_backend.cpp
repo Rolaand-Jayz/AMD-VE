@@ -471,10 +471,13 @@ std::string defaultMiGraphXEnableNhwcForProfile(const std::string& profile) {
     return "0";
 }
 
-std::string defaultMiGraphXEnableCkForProfile(const std::string& profile) {
-    if (profile == "balanced" || profile == "exhaustive") {
-        return "1";
-    }
+// Composable Kernel (CK) GEMMs stay off for every profile. On ROCm 10.2's
+// MIGraphX, a program compiled with MIGRAPHX_ENABLE_CK=1 keeps uncompiled
+// gpu::ck_gemm instructions and fails at its first eval with
+// "Not computable: gpu::ck_gemm" (seen with every transformer depth model).
+// Setting MIGRAPHX_ENABLE_CK=1 in the environment still opts back in.
+// Keep in sync with defaultMiGraphXEnableCk() in model_manager.cpp.
+std::string defaultMiGraphXEnableCkForProfile(const std::string& /*profile*/) {
     return "0";
 }
 
@@ -1590,6 +1593,52 @@ void packRgbTileClampToNchwFp16(const std::uint8_t* source,
     });
 }
 
+// Depth Anything family models (V2, V3, Distill Any Depth) expect ImageNet
+// mean/std normalized RGB, not plain [0,1]. Used by the stereo whole-frame
+// path, whose source is already resized to the model input.
+constexpr float kImageNetMean[3] = {0.485f, 0.456f, 0.406f};
+constexpr float kImageNetStd[3] = {0.229f, 0.224f, 0.225f};
+
+template <typename StoreFn>
+void packRgbImageNetNormalizedToNchw(const std::uint8_t* source,
+                                     int width,
+                                     int height,
+                                     StoreFn&& store) {
+    const std::size_t hw = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    float scale[3];
+    float bias[3];
+    for (int c = 0; c < 3; ++c) {
+        scale[c] = 1.0f / (255.0f * kImageNetStd[c]);
+        bias[c] = -kImageNetMean[c] / kImageNetStd[c];
+    }
+    parallelForRows(height, width, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                const std::size_t i = row + static_cast<std::size_t>(x);
+                const std::uint8_t* px = source + i * 3u;
+                for (std::size_t c = 0; c < 3u; ++c) {
+                    store(c * hw + i, static_cast<float>(px[c]) * scale[c] + bias[c]);
+                }
+            }
+        }
+    });
+}
+
+void packRgbImageNetNormalizedToNchwFp16(const std::uint8_t* source, int width, int height,
+                                         std::uint16_t* tensor) {
+    packRgbImageNetNormalizedToNchw(source, width, height, [tensor](std::size_t i, float v) {
+        tensor[i] = floatToHalfBitsLocal(v);
+    });
+}
+
+void packRgbImageNetNormalizedToNchwFp32(const std::uint8_t* source, int width, int height,
+                                         float* tensor) {
+    packRgbImageNetNormalizedToNchw(source, width, height, [tensor](std::size_t i, float v) {
+        tensor[i] = v;
+    });
+}
+
 struct PackedRgbFrameView {
     const std::uint8_t* data = nullptr;
     int linesize = 0;
@@ -2434,6 +2483,32 @@ int resolveStereoDepthResolution(const EnhancementStage& stage,
     return roundStereoDepthResolutionUp(requestedResolution);
 }
 
+struct ImageSizeWh {
+    int width = 0;
+    int height = 0;
+};
+
+// Depth for stereo is estimated on the whole frame, scaled down so the short
+// side matches the requested depth resolution and the aspect ratio is kept
+// (both sides a multiple of the ViT patch stride). Tiling the frame instead
+// gives each tile its own relative depth scale, which shows up as seams and
+// jumps in the 3D image along the tile borders.
+ImageSizeWh resolveStereoDepthInputSize(int depthResolution, int sourceWidth, int sourceHeight) {
+    if (sourceWidth <= 0 || sourceHeight <= 0) {
+        return {depthResolution, depthResolution};
+    }
+    const bool landscape = sourceWidth >= sourceHeight;
+    const double aspect = landscape
+        ? static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight)
+        : static_cast<double>(sourceHeight) / static_cast<double>(sourceWidth);
+    const int stride = kStereoDepthResolutionStride;
+    int longSide = static_cast<int>(std::lround(
+        static_cast<double>(depthResolution) * aspect / static_cast<double>(stride))) * stride;
+    longSide = std::clamp(longSide, depthResolution, 4096 - (4096 % stride));
+    return landscape ? ImageSizeWh{longSide, depthResolution}
+                     : ImageSizeWh{depthResolution, longSide};
+}
+
 enum class StereoOutputFormat {
     FullSbs,
     HalfSbs,
@@ -2539,7 +2614,7 @@ StereoStageConfig buildStereoStageConfig(const EnhancementStage& stage) {
         getStageStringParam(stage, "synthetic_view", "both"));
     config.padMode = parseStereoPadMode(
         getStageStringParam(stage, "pad_mode", "tblr"));
-    config.method = toLowerCopy(getStageStringParam(stage, "method", "grid_sample"));
+    config.method = toLowerCopy(getStageStringParam(stage, "method", "forward_fill"));
     config.mapper = getStageStringParam(stage, "mapper", "");
     config.mapperType = toLowerCopy(getStageStringParam(stage, "mapper_type", "auto"));
     config.divergence = getStageDoubleParam(stage, "divergence", 2.0);
@@ -3357,6 +3432,124 @@ StereoRgbImage synthesizeStereoEye(const StereoRgbImage& baseImage,
     return eye;
 }
 
+// Forward warp with a depth test ("forward_fill"). Every source pixel is
+// pushed to its shifted position in the eye; where two land on the same spot
+// the nearer one wins, and spots nothing lands on (areas the foreground
+// uncovers) are filled from the farther neighbour, i.e. the background is
+// stretched rather than the foreground. The backward "grid_sample" method
+// looks depth up at the destination pixel, which along depth edges belongs
+// to the other object: it copies a strip of the foreground a second time and
+// warps outlines. Depth convention: larger = nearer.
+StereoRgbImage synthesizeStereoEyeForward(const StereoRgbImage& baseImage,
+                                          const std::vector<float>& depth,
+                                          double divergence,
+                                          double convergence,
+                                          bool passthrough,
+                                          double sampleDirection) {
+    if (passthrough) {
+        return baseImage;
+    }
+    const int width = baseImage.width;
+    const int height = baseImage.height;
+    StereoRgbImage eye = makeRgbImage(width, height);
+    if (width <= 0 || height <= 0) {
+        return eye;
+    }
+    const int baseSize = std::max(width, height);
+    const double pixelShiftScale =
+        divergence * 0.01
+        * (static_cast<double>(baseSize) / static_cast<double>(width))
+        * (static_cast<double>(std::max(width - 1, 0)) * 0.5);
+    // A span between two neighbouring source pixels is interpolated when it
+    // stretches by at most this much; wider spans are a depth edge and are
+    // left as a hole for the background fill.
+    constexpr double kMaxSpanStretch = 2.0;
+    constexpr float kEmpty = -std::numeric_limits<float>::infinity();
+
+    parallelForRows(height, width, [&](int beginRow, int endRow) {
+        std::vector<float> zbuf(static_cast<std::size_t>(width));
+        std::vector<double> dest(static_cast<std::size_t>(width));
+        for (int y = beginRow; y < endRow; ++y) {
+            const std::size_t rowBase = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+            const std::uint8_t* src = baseImage.pixels.data() + rowBase * 3u;
+            const float* d = depth.data() + rowBase;
+            std::uint8_t* out = eye.pixels.data() + rowBase * 3u;
+            std::fill(zbuf.begin(), zbuf.end(), kEmpty);
+            for (int x = 0; x < width; ++x) {
+                const double shift = (static_cast<double>(d[x]) - convergence) * pixelShiftScale;
+                dest[static_cast<std::size_t>(x)] = static_cast<double>(x) - sampleDirection * shift;
+            }
+            auto write = [&](int i, float z, double r, double g, double b) {
+                const auto ui = static_cast<std::size_t>(i);
+                if (z < zbuf[ui]) return;
+                zbuf[ui] = z;
+                out[ui * 3u + 0u] = static_cast<std::uint8_t>(std::clamp(r, 0.0, 255.0) + 0.5);
+                out[ui * 3u + 1u] = static_cast<std::uint8_t>(std::clamp(g, 0.0, 255.0) + 0.5);
+                out[ui * 3u + 2u] = static_cast<std::uint8_t>(std::clamp(b, 0.0, 255.0) + 0.5);
+            };
+            auto splat = [&](int x) {
+                const long i = std::lround(dest[static_cast<std::size_t>(x)]);
+                if (i < 0 || i >= width) return;
+                const std::uint8_t* c = src + static_cast<std::size_t>(x) * 3u;
+                write(static_cast<int>(i), d[x], c[0], c[1], c[2]);
+            };
+            for (int x = 0; x + 1 < width; ++x) {
+                const double p0 = dest[static_cast<std::size_t>(x)];
+                const double p1 = dest[static_cast<std::size_t>(x) + 1u];
+                const double span = p1 - p0;
+                if (span <= 0.0 || span > kMaxSpanStretch) {
+                    splat(x);
+                    continue;
+                }
+                const int first = std::max(0, static_cast<int>(std::ceil(p0)));
+                const int last = std::min(width - 1, static_cast<int>(std::ceil(p1)) - 1);
+                const std::uint8_t* c0 = src + static_cast<std::size_t>(x) * 3u;
+                const std::uint8_t* c1 = c0 + 3u;
+                for (int i = first; i <= last; ++i) {
+                    const double t = (static_cast<double>(i) - p0) / span;
+                    const double u = 1.0 - t;
+                    write(i,
+                          static_cast<float>(u * static_cast<double>(d[x]) + t * static_cast<double>(d[x + 1])),
+                          u * c0[0] + t * c1[0], u * c0[1] + t * c1[1], u * c0[2] + t * c1[2]);
+                }
+            }
+            splat(width - 1);
+
+            // Fill holes from the farther (background) side.
+            int x = 0;
+            while (x < width) {
+                if (zbuf[static_cast<std::size_t>(x)] != kEmpty) {
+                    ++x;
+                    continue;
+                }
+                const int runStart = x;
+                while (x < width && zbuf[static_cast<std::size_t>(x)] == kEmpty) ++x;
+                const int left = runStart - 1;
+                const int right = x;
+                int from = -1;
+                if (left >= 0 && right < width) {
+                    from = zbuf[static_cast<std::size_t>(left)] <= zbuf[static_cast<std::size_t>(right)]
+                        ? left : right;
+                } else if (left >= 0) {
+                    from = left;
+                } else if (right < width) {
+                    from = right;
+                }
+                if (from < 0) {
+                    std::copy(src, src + static_cast<std::size_t>(width) * 3u, out);
+                    break;
+                }
+                for (int i = runStart; i < right; ++i) {
+                    std::copy(out + static_cast<std::size_t>(from) * 3u,
+                              out + static_cast<std::size_t>(from) * 3u + 3u,
+                              out + static_cast<std::size_t>(i) * 3u);
+                }
+            }
+        }
+    });
+    return eye;
+}
+
 bool renderStereoFrame(const std::uint8_t* sourceRgb,
                        int sourceWidth,
                        int sourceHeight,
@@ -3382,10 +3575,13 @@ bool renderStereoFrame(const std::uint8_t* sourceRgb,
 
     const bool leftPassthrough = config.syntheticView == SyntheticViewMode::Right;
     const bool rightPassthrough = config.syntheticView == SyntheticViewMode::Left;
-    StereoRgbImage leftEye = synthesizeStereoEye(
+    const auto makeEye = config.method == "grid_sample"
+        ? &synthesizeStereoEye
+        : &synthesizeStereoEyeForward;
+    StereoRgbImage leftEye = makeEye(
         baseImage, depth, effectiveDivergence, config.convergence,
         leftPassthrough, -1.0);
-    StereoRgbImage rightEye = synthesizeStereoEye(
+    StereoRgbImage rightEye = makeEye(
         baseImage, depth, effectiveDivergence, config.convergence,
         rightPassthrough, 1.0);
 
@@ -4652,14 +4848,19 @@ StageResult MiGraphXBackend::processVideoFile(
         int requestedStereoDepthResolution = kDefaultStereoDepthResolution;
         const int stereoDepthResolution = resolveStereoDepthResolution(
             stage, inW, inH, limitedToSource, requestedStereoDepthResolution);
-        tileConfig.width = stereoDepthResolution;
-        tileConfig.height = stereoDepthResolution;
-        const int maxStereoOverlap = std::max(0, (stereoDepthResolution / 2) - 1);
-        tileConfig.overlap = std::min(tileConfig.overlap, maxStereoOverlap);
+        const ImageSizeWh depthInput =
+            resolveStereoDepthInputSize(stereoDepthResolution, inW, inH);
+        // One whole-frame inference per video frame: no tiles, no overlap,
+        // batch 1.
+        tileConfig.width = depthInput.width;
+        tileConfig.height = depthInput.height;
+        tileConfig.overlap = 0;
+        tileConfig.batch = 1;
+        tileConfig.batchExplicit = true;
         std::cout << "[migraphx] stereo depth resolution requested="
                   << requestedStereoDepthResolution
-                  << " -> model input " << stereoDepthResolution << "x"
-                  << stereoDepthResolution;
+                  << " -> requested whole-frame model input " << depthInput.width << "x"
+                  << depthInput.height;
         if (limitedToSource) {
             std::cout << " (limited to source)";
         }
@@ -4857,7 +5058,7 @@ StageResult MiGraphXBackend::processVideoFile(
     }
     std::vector<TileDispatch> tileDispatches;
     tileDispatches.reserve(tileXs.size() * tileYs.size());
-    for (std::size_t tileRow = 0; tileRow < tileYs.size(); ++tileRow) {
+    for (std::size_t tileRow = 0; tileRow < tileYs.size() && !stereo3dStage; ++tileRow) {
         for (std::size_t tileCol = 0; tileCol < tileXs.size(); ++tileCol) {
             tileDispatches.push_back(TileDispatch{
                 tileXs[tileCol],
@@ -4867,7 +5068,13 @@ StageResult MiGraphXBackend::processVideoFile(
             });
         }
     }
-    const std::size_t tilesPerFrame = tileXs.size() * tileYs.size();
+    if (stereo3dStage) {
+        // Whole frame: the source is resized to the model input before
+        // packing, and the depth output is resampled back to the full frame.
+        tileDispatches.push_back(TileDispatch{0, 0, TileWindow{0, inW, 0}, TileWindow{0, inH, 0}});
+    }
+    const std::size_t tilesPerFrame = tileDispatches.size();
+    std::vector<std::uint8_t> stereoDepthInputRgb;
 
     const frame_io::RgbVideoSourceMode preferredFrameSourceMode =
         preferredFrameSourceModeFromEnv();
@@ -5202,6 +5409,23 @@ StageResult MiGraphXBackend::processVideoFile(
                 stereoDepthFrame.resize(
                     static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH));
             }
+            if (stereo3dStage) {
+                // Stereo synthesis needs the packed RGB frame anyway.
+                const auto stereoPrepStart = Clock::now();
+                if (rgbInput == nullptr &&
+                    (!inputFrameMaterializer.resolveRgb24(inputFrame, rgbInput, loopError) ||
+                     rgbInput == nullptr)) {
+                    return false;
+                }
+                const std::size_t depthInputBytes = static_cast<std::size_t>(modelInW)
+                    * static_cast<std::size_t>(modelInH) * 3u;
+                if (stereoDepthInputRgb.size() != depthInputBytes) {
+                    stereoDepthInputRgb.resize(depthInputBytes);
+                }
+                resizeRgbBufferBilinear(rgbInput->data(), inW, inH,
+                                        stereoDepthInputRgb.data(), modelInW, modelInH);
+                preprocessTime += Clock::now() - stereoPrepStart;
+            }
 
             for (std::size_t batchStart = 0; batchStart < tileDispatches.size();
                  batchStart += static_cast<std::size_t>(compiledBatch)) {
@@ -5225,7 +5449,11 @@ StageResult MiGraphXBackend::processVideoFile(
                         const std::size_t dispatchIndex =
                             batchStart + std::min(slot, activeTiles - 1u);
                         const TileDispatch& dispatch = tileDispatches[dispatchIndex];
-                        if (usePackedRgbFrameView) {
+                        if (stereo3dStage) {
+                            packRgbImageNetNormalizedToNchwFp16(
+                                stereoDepthInputRgb.data(), modelInW, modelInH,
+                                batchTensorPtr + slot * tileTensorElements);
+                        } else if (usePackedRgbFrameView) {
                             packPackedRgbFrameTileClampToNchwFp16(
                                 packedRgbView,
                                 dispatch.tileX,
@@ -5263,7 +5491,11 @@ StageResult MiGraphXBackend::processVideoFile(
                         const std::size_t dispatchIndex =
                             batchStart + std::min(slot, activeTiles - 1u);
                         const TileDispatch& dispatch = tileDispatches[dispatchIndex];
-                        if (usePackedRgbFrameView) {
+                        if (stereo3dStage) {
+                            packRgbImageNetNormalizedToNchwFp32(
+                                stereoDepthInputRgb.data(), modelInW, modelInH,
+                                batchTensorPtr + slot * tileTensorElements);
+                        } else if (usePackedRgbFrameView) {
                             packPackedRgbFrameTileClampToNchwFp32(
                                 packedRgbView,
                                 dispatch.tileX,
@@ -5332,9 +5564,11 @@ StageResult MiGraphXBackend::processVideoFile(
                                 dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
                             const int dstX = dispatch.srcXWindow.begin;
                             const int dstY = dispatch.srcYWindow.begin;
+                            // The model saw the whole frame: map full-frame
+                            // pixels onto the depth output.
                             blitNchwFp16TileRegionChannel0ResampledToPlane(
                                 tileOutput, modelOutW, modelOutH,
-                                modelInW, modelInH,
+                                inW, inH,
                                 dispatch.srcXWindow.offset,
                                 dispatch.srcYWindow.offset,
                                 copyWidth, copyHeight,
@@ -5365,9 +5599,11 @@ StageResult MiGraphXBackend::processVideoFile(
                                 dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
                             const int dstX = dispatch.srcXWindow.begin;
                             const int dstY = dispatch.srcYWindow.begin;
+                            // The model saw the whole frame: map full-frame
+                            // pixels onto the depth output.
                             blitNchwFp32TileRegionChannel0ResampledToPlane(
                                 tileOutput, modelOutW, modelOutH,
-                                modelInW, modelInH,
+                                inW, inH,
                                 dispatch.srcXWindow.offset,
                                 dispatch.srcYWindow.offset,
                                 copyWidth, copyHeight,

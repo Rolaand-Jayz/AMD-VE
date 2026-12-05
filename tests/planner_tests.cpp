@@ -148,6 +148,8 @@ void testCatalogIncludesStereoDepthModels() {
     bool sawDaV2Base = false;
     bool sawDaV2Large = false;
     bool sawDistillSmall = false;
+    bool sawDa3MonoLarge = false;
+    bool sawDa3Small = false;
     bool sawDepthAnythingFp32Variant = false;
 
     int stereoModelCount = 0;
@@ -158,8 +160,18 @@ void testCatalogIncludesStereoDepthModels() {
         ++stereoModelCount;
         check(entry.sourceFormat == ave::ModelFormat::Onnx,
               "stereo_3d catalog entries should be ONNX");
-        check(!entry.downloadUrl.empty(),
-              "stereo_3d catalog entries must provide a download URL");
+        // Locally exported models have no public download but must name the
+        // file the export tool writes and the tool that writes it.
+        const bool locallyExported = entry.id == "depth-anything-3-small";
+        if (locallyExported) {
+            check(entry.downloadUrl.empty() && !entry.filename.empty() &&
+                      entry.description.find("tools/da3_export/export_da3_small_onnx.py") !=
+                          std::string::npos,
+                  "locally exported stereo models must name their file and export tool");
+        } else {
+            check(!entry.downloadUrl.empty(),
+                  "stereo_3d catalog entries must provide a download URL");
+        }
         if (entry.id == "depth-anything-v2-small-fp16") {
             sawDaV2Small = true;
         } else if (entry.id == "depth-anything-v2-base-fp16") {
@@ -168,6 +180,21 @@ void testCatalogIncludesStereoDepthModels() {
             sawDaV2Large = true;
         } else if (entry.id == "distill-any-depth-small") {
             sawDistillSmall = true;
+        } else if (entry.id == "depth-anything-3-mono-large") {
+            sawDa3MonoLarge = true;
+            // The community export only runs at fixed square sizes, and
+            // MiGraphX can only parse its single-resolution 1036 graph.
+            check(entry.migraphxCompileWidth == 1036 && entry.migraphxCompileHeight == 1036,
+                  "Depth Anything 3 Mono Large must compile at a fixed 1036x1036");
+            check(!entry.isDefault, "Depth Anything 3 Mono Large must not be the default");
+        } else if (entry.id == "depth-anything-3-small") {
+            sawDa3Small = true;
+            // The export is a static 700x392 graph (multiples of 14, ~16:9).
+            check(entry.migraphxCompileWidth == 700 && entry.migraphxCompileHeight == 392,
+                  "Depth Anything 3 Small must compile at its exported 700x392");
+            check(entry.filename == "depth-anything-3-small-392x700.onnx",
+                  "Depth Anything 3 Small filename must match the export tool's output");
+            check(!entry.isDefault, "Depth Anything 3 Small must not be the default");
         } else if (entry.id.find("depth-anything-v2-") == 0 &&
                    entry.id.find("-fp32") != std::string::npos) {
             sawDepthAnythingFp32Variant = true;
@@ -178,6 +205,8 @@ void testCatalogIncludesStereoDepthModels() {
     check(sawDaV2Base, "Depth Anything V2 Base fp16 stereo model missing");
     check(sawDaV2Large, "Depth Anything V2 Large fp16 stereo model missing");
     check(sawDistillSmall, "Distill Any Depth Small stereo model missing");
+    check(sawDa3MonoLarge, "Depth Anything 3 Mono Large stereo model missing");
+    check(sawDa3Small, "Depth Anything 3 Small stereo model missing");
     check(!sawDepthAnythingFp32Variant,
           "Depth Anything fp32 stereo variants should not be exposed in the catalog");
     check(stereoModelCount >= 6, "expected multiple stereo depth models in catalog");

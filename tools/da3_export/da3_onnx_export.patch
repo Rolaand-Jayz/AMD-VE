@@ -1,0 +1,21 @@
+diff --git a/src/depth_anything_3/model/dinov2/vision_transformer.py b/src/depth_anything_3/model/dinov2/vision_transformer.py
+index f0f8e23..f4e68d4 100644
+--- a/src/depth_anything_3/model/dinov2/vision_transformer.py
++++ b/src/depth_anything_3/model/dinov2/vision_transformer.py
+@@ -326,9 +326,13 @@ class DinoVisionTransformer(nn.Module):
+                     cam_token = kwargs.get("cam_token")
+                 else:
+                     ref_token = self.camera_token[:, :1].expand(B, -1, -1)
+-                    src_token = self.camera_token[:, 1:].expand(B, S - 1, -1)
+-                    cam_token = torch.cat([ref_token, src_token], dim=1)
+-                x[:, :, 0] = cam_token
++                    if S > 1:
++                        src_token = self.camera_token[:, 1:].expand(B, S - 1, -1)
++                        cam_token = torch.cat([ref_token, src_token], dim=1)
++                    else:
++                        # ONNX export: a zero-length expand is traced as length 1, adding a phantom view.
++                        cam_token = ref_token
++                x = torch.cat([cam_token.unsqueeze(2).to(x.dtype), x[:, :, 1:]], dim=2)  # ONNX/MIGraphX: no ScatterND
+ 
+             if self.alt_start != -1 and i >= self.alt_start and i % 2 == 1:
+                 x = self.process_attention(
