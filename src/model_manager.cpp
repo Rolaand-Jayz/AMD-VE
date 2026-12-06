@@ -2363,11 +2363,16 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         error = msg.str();
         // Remember crashes and plain failures; not timeouts, launch failures
         // or kills from outside (Ctrl+C, OOM killer, TERM), which can differ
-        // next time.
+        // next time. A full disk or a card whose memory another program is
+        // holding says nothing about the model either.
         const bool externalKill = signalNum == 2 || signalNum == 9 || signalNum == 15 ||
                                   exitCode == 130 || exitCode == 137 || exitCode == 143;
         const bool timedOut = timeoutAvailable && exitCode == 124;
-        if (rawRc != -1 && !externalKill && !timedOut) {
+        const bool passingCondition =
+            driverOutput.find("No space left on device") != std::string::npos ||
+            driverOutput.find("Gpu allocation failed") != std::string::npos ||
+            driverOutput.find("hipErrorOutOfMemory") != std::string::npos;
+        if (rawRc != -1 && !externalKill && !timedOut && !passingCondition) {
             std::string reason = "migraphx-driver exit " + std::to_string(exitCode);
             {
                 std::lock_guard<std::mutex> lk(outputMtx);

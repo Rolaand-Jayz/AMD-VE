@@ -82,6 +82,23 @@ void testStabilizePlan() {
     check(!contains(plan.passes[1], "-ss"), "no seek without trim");
 }
 
+// A work folder whose name has characters FFmpeg's filter parsers treat as
+// special still gives both passes the same transforms file.
+void testStabilizePathEscaping() {
+    ave::SourcePrepOptions o;
+    o.stabilize = true;
+    ave::SourcePrepPlan plan;
+    std::string error;
+    check(ave::buildSourcePrepPlan("in.mp4", "out.mkv", "/tmp/it's a:b\\c", o, plan, error),
+          "stabilise plan builds for an awkward folder name");
+    const std::string expected = "'/tmp/it\\'\\''s a\\:b\\\\c/stabilize.trf'";
+    check(after(plan.passes[0], "-vf").find("result=" + expected) != std::string::npos,
+          "detect pass escapes the transforms path for both parsers");
+    check(after(plan.passes[1], "-vf").find("vidstabtransform=input=" + expected)
+              != std::string::npos,
+          "transform pass escapes the transforms path the same way");
+}
+
 void testInvalid() {
     ave::SourcePrepOptions o;
     o.trimStartSec = 5.0;
@@ -126,6 +143,7 @@ int main() {
     testNeeded();
     testTrimOnlyPlan();
     testStabilizePlan();
+    testStabilizePathEscaping();
     testInvalid();
     testProgressParse();
     testFinishingPass();

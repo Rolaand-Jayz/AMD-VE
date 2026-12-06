@@ -439,32 +439,6 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
 
     reportProgress(0, 0, "Starting enhancement pipeline\u2026");
 
-    // ── Scene detection (for interpolation stages) ────────────────
-    std::vector<SceneCut> sceneCuts;
-    for (const auto& s : ordered) {
-        if (s.kind != StageKind::Interpolate) continue;
-        auto sdIt = s.params.find("scene_detect");
-        bool doDetect = false;
-        if (sdIt != s.params.end() && std::holds_alternative<bool>(sdIt->second))
-            doDetect = std::get<bool>(sdIt->second);
-        if (!doDetect) break;
-
-        reportProgress(0, 8, "Detecting scene cuts in input video\u2026");
-        std::string sceneError;
-        SceneDetectorOptions opts;
-        sceneDetector_.detect(job.inputPath, opts, sceneCuts, sceneError);
-        if (!sceneError.empty()) {
-            reportProgress(0, 10, "Scene detection warning: " + sceneError);
-            std::cout << "[scene] warning: " << sceneError << '\n';
-        } else {
-            const std::string sceneMsg = "Scene detection complete: "
-                + std::to_string(sceneCuts.size()) + " cut(s) found";
-            reportProgress(0, 10, sceneMsg);
-            std::cout << "[scene] " << sceneMsg << '\n';
-        }
-        break;
-    }
-
     // ── Build a model-resolved copy of the ordered stages ──────────
     std::vector<EnhancementStage> resolvedOrdered;
     resolvedOrdered.reserve(ordered.size());
@@ -474,9 +448,6 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
     for (const auto& s : ordered) {
         EnhancementStage rs =
             resolveModelPath(s, activeBackend, requiredUpscaleFactor(s, job.inputPath));
-        if (rs.kind == StageKind::Interpolate && !sceneCuts.empty()) {
-            rs.params["scene_cut_count"] = static_cast<std::int64_t>(sceneCuts.size());
-        }
         resolvedOrdered.push_back(std::move(rs));
     }
     const auto modelResolveEnd = Clock::now();

@@ -10,7 +10,6 @@
 #include "ave/job.hpp"
 #include "ave/model_manager.hpp"
 #include "ave/planner.hpp"
-#include "ave/scene_detector.hpp"
 
 namespace ave {
 
@@ -55,7 +54,6 @@ class VideoProcessor {
     PipelinePlanner       planner_;
     BackendManager        backendManager_;
     FfmpegRunner          ffmpeg_;
-    SceneDetector         sceneDetector_;
 };
 
 }  // namespace ave

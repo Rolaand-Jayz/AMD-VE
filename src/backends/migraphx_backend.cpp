@@ -6010,6 +6010,7 @@ StageResult MiGraphXBackend::processVideoFile(
                 // Slot 0 is the one-frame-at-a-time path; overlapped frames alternate.
                 const std::size_t frameSlot = overlappedFrames
                     ? overlappedSlot(frameIdx) : std::size_t{0};
+#ifdef AVE_HAVE_HIP
                 if (useMappedHostInputStaging) {
                     // The tensor was built in pinned host memory: copy it into
                     // card memory rather than have the model read it across
@@ -6024,6 +6025,7 @@ StageResult MiGraphXBackend::processVideoFile(
                         return false;
                     }
                 }
+#endif
                 if (overlappedFrames) {
                     // Wait for the frame before this one, start this one, then
                     // bring the finished one back while this one computes.

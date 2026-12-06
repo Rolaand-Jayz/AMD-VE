@@ -18,11 +18,21 @@ std::string formatSeconds(double value) {
     return out.str();
 }
 
-// Values inside an FFmpeg filtergraph are quoted with single quotes; a
-// literal single quote must close the quote, be escaped, and reopen it.
+// A filter option value passes two parsers. The filter's own option parser
+// splits on ':' and reads '\\' and '\'' as escapes, so those three are
+// backslash-escaped first. The filtergraph parser then takes the result
+// inside single quotes, where only a single quote is special: it must close
+// the quote, be escaped, and reopen it.
 std::string quoteFilterValue(const std::string& value) {
-    std::string out = "'";
+    std::string optionLevel;
     for (const char c : value) {
+        if (c == '\\' || c == '\'' || c == ':') {
+            optionLevel += '\\';
+        }
+        optionLevel += c;
+    }
+    std::string out = "'";
+    for (const char c : optionLevel) {
         if (c == '\'') {
             out += "'\\''";
         } else {

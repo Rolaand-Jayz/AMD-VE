@@ -17,9 +17,12 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <variant>
 #include <vector>
 
 #ifdef __unix__
+#  include <csignal>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
@@ -293,7 +296,8 @@ bool runFfmpegWithProgress(
         std::int64_t totalFrames,
         const std::function<void(float, const std::string&)>& taskCb,
         std::string& error,
-        std::atomic<bool>* cancelFlag = nullptr) {
+        std::atomic<bool>* cancelFlag = nullptr,
+        std::atomic<bool>* pauseFlag = nullptr) {
     // Capture stderr to a temp file so we can report the actual error.
     std::string tempError;
     const auto errTmpPath = createSecureTempFilePath(tempBaseDirectory(), "ave_ffmpeg_", tempError);
@@ -302,7 +306,16 @@ bool runFfmpegWithProgress(
         return false;
     }
     const std::string errTmp = errTmpPath->string();
-    const std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
+    std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
+    long childPid = 0;
+#ifdef __unix__
+    // Pausing and cancelling need ffmpeg's process id, which popen() keeps to
+    // itself: have the shell print its own id and then become ffmpeg.
+    const bool reportsPid = cmd.rfind("ffmpeg ", 0) == 0;
+    if (reportsPid) {
+        fullCmd = "echo avepid=$$; exec " + fullCmd;
+    }
+#endif
     std::cout << "[cmd] " << stepName << ": " << cmd << std::endl;
 
     FILE* pipe = popen(fullCmd.c_str(), "r");
@@ -314,12 +327,39 @@ bool runFfmpegWithProgress(
     std::int64_t lastReportedFrame = -100;
     constexpr std::int64_t kReportInterval = 5;
     bool cancelled = false;
+    const auto cancelRequested = [cancelFlag]() {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
+    };
     while (fgets(buf, sizeof(buf), pipe)) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        std::string line = trim(std::string(buf));
+        if (line.rfind("avepid=", 0) == 0) {
+            try {
+                childPid = std::stol(line.substr(7));
+            } catch (...) {
+                childPid = 0;
+            }
+            continue;
+        }
+#ifdef __unix__
+        // Paused: stop ffmpeg itself until the pause ends or the job is
+        // cancelled. Not reading its progress would not hold it back.
+        if (childPid > 0 && pauseFlag != nullptr && pauseFlag->load(std::memory_order_relaxed)) {
+            ::kill(static_cast<pid_t>(childPid), SIGSTOP);
+            while (pauseFlag->load(std::memory_order_relaxed) && !cancelRequested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            ::kill(static_cast<pid_t>(childPid), SIGCONT);
+        }
+#endif
+        if (cancelRequested()) {
             cancelled = true;
+#ifdef __unix__
+            if (childPid > 0) {
+                ::kill(static_cast<pid_t>(childPid), SIGTERM);
+            }
+#endif
             break;
         }
-        std::string line = trim(std::string(buf));
         if (line.rfind("frame=", 0) == 0) {
             try {
                 const std::int64_t frame = std::stoll(line.substr(6));
@@ -688,6 +728,13 @@ void appendFiltersForStage(const EnhancementStage& stage, std::vector<std::strin
             const double fps = clampDouble(getDoubleParam(stage, "fps", 60.0), 1.0, 240.0);
             std::ostringstream os;
             os << "minterpolate=fps=" << formatDouble(fps) << ":mi_mode=mci:mc_mode=aobmc:me_mode=bilat";
+            // scene_detect=false blends across hard cuts too; otherwise the
+            // filter's own scene-change detection repeats the frame at a cut.
+            if (const auto it = stage.params.find("scene_detect");
+                it != stage.params.end() && std::holds_alternative<bool>(it->second) &&
+                !std::get<bool>(it->second)) {
+                os << ":scd=none";
+            }
             filters.push_back(os.str());
             break;
         }
@@ -826,7 +873,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
               << "-c:a aac -b:a 160k "
               << quoteArg(previewClip);
         if (!runFfmpegWithProgress(pvCmd.str(), "create-preview-clip",
-                                   totalInputFrames, nullptr, error))
+                                   totalInputFrames, nullptr, error,
+                                   job.cancelFlag, job.pauseFlag))
             return false;
         currentVideoPath = previewClip;
     }
@@ -899,7 +947,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
                       << quoteArg(nextVideo);
 
             if (!runFfmpegWithProgress(filterCmd.str(), "apply-intermediate-filters",
-                                       totalInputFrames, nullptr, error))
+                                       totalInputFrames, nullptr, error,
+                                       job.cancelFlag, job.pauseFlag))
                 return false;
 
             currentVideoPath = nextVideo;
@@ -1024,7 +1073,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
                       << "-c:v libx264 -crf 0 -preset ultrafast -c:a copy "
                       << quoteArg(aiOutputVideo);
                 if (!runFfmpegWithProgress(fbCmd.str(), "fallback-filter",
-                                           totalInputFrames, nullptr, error))
+                                           totalInputFrames, nullptr, error,
+                                           job.cancelFlag, job.pauseFlag))
                     return false;
             } else {
                 aiOutputVideo = currentVideoPath;
@@ -1088,7 +1138,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
 
     return runFfmpegWithProgress(encCmd.str(), "encode-video",
                                   totalInputFrames,
-                                  encodeCb, error);
+                                  encodeCb, error,
+                                  job.cancelFlag, job.pauseFlag);
 }
 }  // namespace
 
@@ -1187,7 +1238,7 @@ bool FfmpegRunner::encode(const VideoJob& job,
     cmd << quoteArg(job.outputPath);
 
     return runFfmpegWithProgress(cmd.str(), "encode-video", totalFrames, taskCb, error,
-                                 job.cancelFlag);
+                                 job.cancelFlag, job.pauseFlag);
 }
 
 }  // namespace ave
