@@ -57,8 +57,10 @@ class CollapsibleSection final : public QWidget {
     void setSummary(const QString& text);
     void setSwitchChecked(bool on);
     bool switchChecked() const;
-    /// Grays out the whole section, its on/off switch included.
-    void setOffered(bool offered);
+    /// Grays out the section's contents when it cannot be offered. The on/off
+    /// switch stays usable while it is on, so the section can still be turned
+    /// off; `switchToo` = false leaves the switch alone altogether.
+    void setOffered(bool offered, bool switchToo = true);
 
   signals:
     void switchToggled(bool on);
@@ -76,6 +78,9 @@ class CollapsibleSection final : public QWidget {
     void elideSummary();
     ToggleSwitch* switch_ = nullptr;
     bool expanded_ = false;
+    bool offered_ = true;
+    bool offeredCoversSwitch_ = true;
+    void applyOffered();
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -98,6 +103,8 @@ class ControlPanel final : public QWidget {
     void setFiltersRunnable(bool runnable);
     // The engine picked in the toolbar; decides which controls apply.
     void setEngine(ave::BackendType engine);
+    /// Whether the MiGraphX engine can run here (Stereo 3D depends on it).
+    void setMigraphxAvailable(bool available);
 
   signals:
     void settingsChanged();
@@ -248,6 +255,7 @@ class ControlPanel final : public QWidget {
     bool hasClip_ = false;
     bool previewBusy_ = false;
     bool filtersRunnable_ = true;
+    bool migraphxAvailable_ = true;
 };
 
 }  // namespace studio

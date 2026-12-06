@@ -234,6 +234,9 @@ class StudioWindow final : public QMainWindow {
     std::optional<ActiveRender> active_;
     bool paused_ = false;
     bool closing_ = false;        // the window is going away: start nothing new
+    bool closeWaiting_ = false;  // closeEvent is inside one of its waits
+    bool engineProbeRunning_ = false;  // renders wait for it: both set up the GPU runtime
+    bool scriptEngineSelected() const;
     bool sessionLoaded_ = false;  // the saved session has been read in
     QStringList pendingImports_;  // files handed over before that
     bool playing_ = false;

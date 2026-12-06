@@ -22,9 +22,14 @@
 #include <vector>
 
 #ifdef __unix__
+#  include <cerrno>
 #  include <csignal>
+#  include <fcntl.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
+#endif
+#ifdef __linux__
+#  include <sys/prctl.h>
 #endif
 
 #include "ave/backend.hpp"
@@ -287,6 +292,78 @@ std::int64_t countFrames(const std::string& inputPath) {
     return 0; // unknown; progress bar will still show indeterminate
 }
 
+#ifdef __unix__
+// One shell command with its standard output on a pipe, like popen("r"), but
+// with the process id known, so the command can be paused and ended. On
+// Linux the command is also killed when this process goes away: a command
+// that was paused when the app quit or crashed would otherwise stay stopped
+// for good, holding its output file.
+struct PipedCommand {
+    FILE* out = nullptr;
+    pid_t pid = -1;
+};
+
+bool startPipedCommand(const std::string& command, PipedCommand& child) {
+    int fds[2] = {-1, -1};
+#ifdef __linux__
+    if (::pipe2(fds, O_CLOEXEC) != 0) {
+        return false;
+    }
+#else
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+#endif
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+#ifdef __linux__
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() != parent) {
+            ::_exit(127);  // the parent went away before the request took effect
+        }
+#else
+        (void)parent;
+#endif
+        if (::dup2(fds[1], STDOUT_FILENO) < 0) {
+            ::_exit(126);
+        }
+        ::close(fds[0]);
+        ::close(fds[1]);
+        ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(fds[1]);
+    child.out = ::fdopen(fds[0], "r");
+    if (child.out == nullptr) {
+        ::close(fds[0]);
+        ::kill(pid, SIGKILL);
+        int status = 0;
+        (void)::waitpid(pid, &status, 0);
+        return false;
+    }
+    child.pid = pid;
+    return true;
+}
+
+// Closes the pipe and returns the command's wait status (as pclose does).
+int finishPipedCommand(PipedCommand& child) {
+    ::fclose(child.out);
+    child.out = nullptr;
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = ::waitpid(child.pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited < 0 ? -1 : status;
+}
+#endif
+
 // Run an ffmpeg command that includes "-progress -" (writes key=value
 // progress to stdout). stderr is captured to a temp file so full error
 // details are preserved and surfaced when the command fails.
@@ -307,22 +384,32 @@ bool runFfmpegWithProgress(
     }
     const std::string errTmp = errTmpPath->string();
     std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
-    long childPid = 0;
-#ifdef __unix__
-    // Pausing and cancelling need ffmpeg's process id, which popen() keeps to
-    // itself: have the shell print its own id and then become ffmpeg.
-    const bool reportsPid = cmd.rfind("ffmpeg ", 0) == 0;
-    if (reportsPid) {
-        fullCmd = "echo avepid=$$; exec " + fullCmd;
-    }
-#endif
     std::cout << "[cmd] " << stepName << ": " << cmd << std::endl;
 
+#ifdef __unix__
+    // With "exec" the shell becomes ffmpeg, so the child's process id is
+    // ffmpeg's and signals sent to it pause or end ffmpeg itself.
+    const bool childIsFfmpeg = cmd.rfind("ffmpeg ", 0) == 0;
+    if (childIsFfmpeg) {
+        fullCmd = "exec " + fullCmd;
+    }
+    PipedCommand child;
+    if (!startPipedCommand(fullCmd, child)) {
+        error = stepName + " could not be started.";
+        std::error_code rmEc;
+        std::filesystem::remove(errTmp, rmEc);
+        return false;
+    }
+    FILE* pipe = child.out;
+    const pid_t childPid = childIsFfmpeg ? child.pid : -1;
+#else
+    (void)pauseFlag;  // pausing needs the child's process id
     FILE* pipe = popen(fullCmd.c_str(), "r");
     if (!pipe) {
         error = stepName + " could not be started (popen failed).";
         return false;
     }
+#endif
     char buf[512];
     std::int64_t lastReportedFrame = -100;
     constexpr std::int64_t kReportInterval = 5;
@@ -332,30 +419,22 @@ bool runFfmpegWithProgress(
     };
     while (fgets(buf, sizeof(buf), pipe)) {
         std::string line = trim(std::string(buf));
-        if (line.rfind("avepid=", 0) == 0) {
-            try {
-                childPid = std::stol(line.substr(7));
-            } catch (...) {
-                childPid = 0;
-            }
-            continue;
-        }
 #ifdef __unix__
         // Paused: stop ffmpeg itself until the pause ends or the job is
         // cancelled. Not reading its progress would not hold it back.
         if (childPid > 0 && pauseFlag != nullptr && pauseFlag->load(std::memory_order_relaxed)) {
-            ::kill(static_cast<pid_t>(childPid), SIGSTOP);
+            ::kill(childPid, SIGSTOP);
             while (pauseFlag->load(std::memory_order_relaxed) && !cancelRequested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            ::kill(static_cast<pid_t>(childPid), SIGCONT);
+            ::kill(childPid, SIGCONT);
         }
 #endif
         if (cancelRequested()) {
             cancelled = true;
 #ifdef __unix__
             if (childPid > 0) {
-                ::kill(static_cast<pid_t>(childPid), SIGTERM);
+                ::kill(childPid, SIGTERM);
             }
 #endif
             break;
@@ -376,7 +455,11 @@ bool runFfmpegWithProgress(
             if (taskCb) taskCb(1.0f, stepName + " \u2013 complete");
         }
     }
+#ifdef __unix__
+    const int ret = process_observer::normalizeShellExitCode(finishPipedCommand(child));
+#else
     const int ret = process_observer::normalizeShellExitCode(pclose(pipe));
+#endif
 
     if (cancelled) {
         error = stepName + " cancelled by user.";

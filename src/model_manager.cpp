@@ -2222,6 +2222,7 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
 
     std::string lastOutputLine;
     std::string capturedOutput;
+    bool sawPassingCondition = false;  // disk full or GPU memory taken: not the model's fault
     std::mutex outputMtx;
     int rawRc = -1;
     int exitCode = -1;
@@ -2239,6 +2240,7 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             std::lock_guard<std::mutex> lk(outputMtx);
             lastOutputLine.clear();
             capturedOutput.clear();
+            sawPassingCondition = false;
         }
 
         std::thread compileThread([&]() {
@@ -2251,6 +2253,13 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
                     }
                     std::lock_guard<std::mutex> lk(outputMtx);
                     lastOutputLine = line;
+                    // Looked for in every line: the kept output is capped and
+                    // these messages come at the very end.
+                    if (line.find("No space left on device") != std::string::npos ||
+                        line.find("Gpu allocation failed") != std::string::npos ||
+                        line.find("hipErrorOutOfMemory") != std::string::npos) {
+                        sawPassingCondition = true;
+                    }
                     if (capturedOutput.size() < 16384) {
                         capturedOutput.append(line);
                         capturedOutput.push_back('\n');
@@ -2368,10 +2377,11 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         const bool externalKill = signalNum == 2 || signalNum == 9 || signalNum == 15 ||
                                   exitCode == 130 || exitCode == 137 || exitCode == 143;
         const bool timedOut = timeoutAvailable && exitCode == 124;
-        const bool passingCondition =
-            driverOutput.find("No space left on device") != std::string::npos ||
-            driverOutput.find("Gpu allocation failed") != std::string::npos ||
-            driverOutput.find("hipErrorOutOfMemory") != std::string::npos;
+        bool passingCondition = false;
+        {
+            std::lock_guard<std::mutex> lk(outputMtx);
+            passingCondition = sawPassingCondition;
+        }
         if (rawRc != -1 && !externalKill && !timedOut && !passingCondition) {
             std::string reason = "migraphx-driver exit " + std::to_string(exitCode);
             {

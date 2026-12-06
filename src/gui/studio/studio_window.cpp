@@ -14,6 +14,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDragEnterEvent>
+#include <QElapsedTimer>
 #include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -783,6 +784,7 @@ void StudioWindow::importFiles(const QStringList& paths) {
         return;
     }
     QString firstNew;
+    QString firstExisting;  // path of the first file that was already listed
     int skipped = 0;
     for (const QString& raw : paths) {
         QFileInfo fi(raw);
@@ -804,6 +806,9 @@ void StudioWindow::importFiles(const QStringList& paths) {
         const bool exists = std::any_of(clips_.begin(), clips_.end(),
                                         [&](const Clip& c) { return c.path == path; });
         if (exists) {
+            if (firstExisting.isEmpty()) {
+                firstExisting = path;
+            }
             continue;
         }
         const QString id = addClip(path);
@@ -822,6 +827,15 @@ void StudioWindow::importFiles(const QStringList& paths) {
             }
         }
         saveSession();
+    } else if (!firstExisting.isEmpty()) {
+        // Nothing new, but the file asked for is in the list: show it.
+        for (int i = 0; i < mediaList_->count(); ++i) {
+            const Clip* c = clipById(mediaList_->item(i)->data(RoleClipId).toString());
+            if (c != nullptr && c->path == firstExisting) {
+                mediaList_->setCurrentRow(i);
+                break;
+            }
+        }
     }
 }
 
@@ -1412,7 +1426,15 @@ void StudioWindow::openSettingsDialog() {
     dlg.exec();
     runner_->releaseEngine();  // compile/precision options may have changed
     if (const int i = engineCombo_->findData(static_cast<int>(appSettings_.defaultBackend)); i >= 0) {
-        engineCombo_->setCurrentIndex(i);
+        // An engine that is grayed out as not available here is not selected.
+        const auto* model = qobject_cast<QStandardItemModel*>(engineCombo_->model());
+        const bool usable = model == nullptr || model->item(i) == nullptr || model->item(i)->isEnabled();
+        if (usable) {
+            engineCombo_->setCurrentIndex(i);
+        } else if (i != engineCombo_->currentIndex()) {
+            log(tr("The %1 engine is not available on this system; the engine was left as it is.")
+                    .arg(engineCombo_->itemText(i)));
+        }
     }
 }
 
@@ -1457,6 +1479,11 @@ void StudioWindow::showBackendProbe() {
 
 ave::BackendType StudioWindow::currentEngine() const {
     return static_cast<ave::BackendType>(engineCombo_->currentData().toInt());
+}
+
+bool StudioWindow::scriptEngineSelected() const {
+    const auto e = currentEngine();
+    return e == ave::BackendType::GlslShader || e == ave::BackendType::VapourSynth;
 }
 
 void StudioWindow::refreshEngineHints() {
@@ -1507,7 +1534,7 @@ bool StudioWindow::buildTask(const Clip& clip, bool preview, double start, doubl
 
     ave::VideoJob& job = task.job;
     job.requestedBackend = currentEngine();
-    job.requestedStages = buildStages(s, clip.info);
+    job.requestedStages = buildStages(s, clip.info, scriptEngineSelected());
     job.catalogFilters = buildFilters(s);
     job.previewFrameInterval = std::max(1, appSettings_.previewFrameInterval);
     job.encode.threads = appSettings_.ffmpegThreads;
@@ -1580,7 +1607,7 @@ void StudioWindow::requestPreview(double durationSec) {
     Clip* clip = currentClip();
     if (clip == nullptr || !clip->info.valid()) return;
     if (playing_) stopPlayback();
-    if (isPassthrough(clip->settings, clip->info)) {
+    if (isPassthrough(clip->settings, clip->info, scriptEngineSelected())) {
         QMessageBox::information(this, tr("Preview"),
                                  tr("Nothing to preview yet: turn on at least one enhancement, "
                                     "an output size, a frame rate or another effect."));
@@ -1606,7 +1633,7 @@ void StudioWindow::requestPreview(double durationSec) {
     p.start = start;
     p.duration = end - start;
     p.settings = clip->settings;
-    p.summary = summarize(clip->settings, clip->info);
+    p.summary = summarize(clip->settings, clip->info, scriptEngineSelected());
     p.outputPath = cacheDir() + QStringLiteral("/previews/preview-%1.mp4").arg(p.id);
     QString error;
     if (!buildTask(*clip, true, start, end, p.outputPath, p.task, error)) {
@@ -1723,7 +1750,7 @@ StudioWindow::ExportItem* StudioWindow::exportById(const QString& id) {
 }
 
 void StudioWindow::scheduleNext() {
-    if (rendering() || paused_ || closing_) {
+    if (rendering() || paused_ || closing_ || engineProbeRunning_) {
         return;
     }
     // Previews first: they are short and the user is waiting to look.
@@ -2273,16 +2300,28 @@ void StudioWindow::probeEngines() {
     // Engines that cannot run on this system are grayed out in the list
     // instead of failing a render later. Probing starts external tools, so
     // it runs off the UI thread.
+    // Renders wait until it is done (a few seconds after start): the probe
+    // and a render's engine start-up both set up the GPU runtime.
+    engineProbeRunning_ = true;
     QPointer<StudioWindow> self(this);
     std::thread([self]() {
         ave::BackendManager manager;
         const auto infos = manager.probeBackends();
         QMetaObject::invokeMethod(qApp, [self, infos]() {
             if (!self) return;
+            self->engineProbeRunning_ = false;
+            // Whatever happens below, queued renders may start afterwards.
+            struct StartQueued {
+                StudioWindow* w;
+                ~StartQueued() { w->scheduleNext(); }
+            } startQueued{self.data()};
             auto* model = qobject_cast<QStandardItemModel*>(self->engineCombo_->model());
             if (model == nullptr) return;
             bool currentUnavailable = false;
             for (const auto& info : infos) {
+                if (info.type == ave::BackendType::MiGraphX) {
+                    self->panel_->setMigraphxAvailable(info.available);
+                }
                 const int i = self->engineCombo_->findData(static_cast<int>(info.type));
                 if (i < 0) continue;
                 if (auto* item = model->item(i)) {
@@ -2301,7 +2340,10 @@ void StudioWindow::probeEngines() {
             if (currentUnavailable) {
                 self->log(tr("The %1 engine is not available on this system; using Auto.")
                               .arg(self->engineCombo_->currentText()));
+                // Not saved as the preference: the engine may be back later.
+                const QSignalBlocker block(self->engineCombo_);
                 self->engineCombo_->setCurrentIndex(0);
+                self->refreshEngineHints();
             }
         }, Qt::QueuedConnection);
     }).detach();
@@ -2318,8 +2360,9 @@ void StudioWindow::removeStaleWorkDirs() {
     for (const QFileInfo& entry : entries) {
         bool ownerAlive = false;
         QFile pidFile(entry.absoluteFilePath() + QStringLiteral("/owner.pid"));
-        if (pidFile.open(QIODevice::ReadOnly)) {
-            const qint64 pid = pidFile.readAll().trimmed().toLongLong();
+        const qint64 pid = pidFile.open(QIODevice::ReadOnly)
+                               ? pidFile.readAll().trimmed().toLongLong() : 0;
+        if (pid > 0) {
             ownerAlive = TaskRunner::processExists(pid);
         } else {
             // No owner recorded: only clear it once it is clearly abandoned.
@@ -2415,6 +2458,12 @@ void StudioWindow::loadSession() {
 }
 
 void StudioWindow::closeEvent(QCloseEvent* event) {
+    if (closeWaiting_) {
+        // A second close request while the first one waits for the engine
+        // probe or the render to stop: the first one finishes the job.
+        event->ignore();
+        return;
+    }
     const bool busy = rendering() ||
                       std::any_of(exports_.begin(), exports_.end(),
                                   [](const ExportItem& e) { return e.status == ItemStatus::Queued; });
@@ -2431,6 +2480,22 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
     closing_ = true;
     saveSession();
     appSettings_.save();
+    closeWaiting_ = true;
+    if (engineProbeRunning_) {
+        // Right after start: let the engine probe finish instead of ending
+        // the process while it is inside the GPU runtime.
+        QEventLoop loop;
+        QTimer poll;
+        QElapsedTimer waited;
+        waited.start();
+        connect(&poll, &QTimer::timeout, &loop, [this, &loop, &waited]() {
+            if (!engineProbeRunning_ || waited.elapsed() > 15000) loop.quit();
+        });
+        poll.start(100);
+        setEnabled(false);
+        loop.exec();
+        setEnabled(true);
+    }
     if (runner_->isRunning()) {
         // Let the render stop on its own, so it removes its unfinished
         // output and scratch files. If it does not react in time (a model
@@ -2450,6 +2515,7 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
         }
         setEnabled(true);
     }
+    closeWaiting_ = false;
     // Previews live in the cache and are only meaningful for this session.
     for (const auto& p : previews_) {
         QFile::remove(p.outputPath);

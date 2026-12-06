@@ -204,7 +204,7 @@ CollapsibleSection::CollapsibleSection(const QString& title, bool hasSwitch, QWi
         switch_ = new ToggleSwitch(header_);
         h->addWidget(switch_);
         connect(switch_, &ToggleSwitch::toggled, this, [this](bool on) {
-            bodyWidget_->setEnabled(on);
+            applyOffered();
             if (on && !expanded_) {
                 setExpanded(true);
             }
@@ -247,17 +247,25 @@ void CollapsibleSection::setSwitchChecked(bool on) {
     }
     QSignalBlocker block(switch_);
     switch_->setChecked(on);
-    bodyWidget_->setEnabled(on);
+    applyOffered();
 }
 
 bool CollapsibleSection::switchChecked() const {
     return switch_ == nullptr || switch_->isChecked();
 }
 
-void CollapsibleSection::setOffered(bool offered) {
-    bodyWidget_->setEnabled(offered);
+void CollapsibleSection::setOffered(bool offered, bool switchToo) {
+    offered_ = offered;
+    offeredCoversSwitch_ = switchToo;
+    applyOffered();
+}
+
+void CollapsibleSection::applyOffered() {
+    const bool on = switch_ == nullptr || switch_->isChecked();
+    bodyWidget_->setEnabled(offered_ && on);
     if (switch_ != nullptr) {
-        switch_->setEnabled(offered);
+        // A section that is on can always be switched off.
+        switch_->setEnabled(offered_ || !offeredCoversSwitch_ || on);
     }
 }
 
@@ -1128,9 +1136,15 @@ void ControlPanel::setEngine(ave::BackendType engine) {
     refreshSummaries();
 }
 
+void ControlPanel::setMigraphxAvailable(bool available) {
+    migraphxAvailable_ = available;
+    refreshSummaries();
+}
+
 bool ControlPanel::stereoRunnable() const {
 #ifdef AVE_HAVE_MIGRAPHX
-    return engine_ == ave::BackendType::Auto || engine_ == ave::BackendType::MiGraphX;
+    return migraphxAvailable_ &&
+           (engine_ == ave::BackendType::Auto || engine_ == ave::BackendType::MiGraphX);
 #else
     return false;
 #endif
@@ -1439,13 +1453,13 @@ void ControlPanel::refreshSummaries() {
     // The two script engines replace the color stage with a fixed automatic
     // levels pass, so the sliders have nothing to set there.
     const bool colorAdjustable = !filtersRunnable_;
-    colorSection_->body()->parentWidget()->setEnabled(colorAdjustable);
+    colorSection_->setOffered(colorAdjustable, false);
     colorSection_->body()->parentWidget()->setToolTip(
         colorAdjustable ? QString()
                         : tr("The GLSL Shader and VapourSynth engines apply automatic levels "
                              "instead of these settings."));
     colorSection_->setSummary(!s_.color ? tr("Off")
-                              : colorAdjustable ? tr("On") : tr("Automatic with this engine"));
+                              : colorAdjustable ? tr("On") : tr("Automatic levels"));
     grainSection_->setSummary(s_.grain ? QString::number(s_.grainAmount) : tr("Off"));
     // 2D-to-3D needs the depth models, which only the MiGraphX engine runs.
     const bool stereoOffered = stereoRunnable();
@@ -1489,7 +1503,7 @@ void ControlPanel::refreshSummaries() {
     if (!hasClip_) {
         outputInfo_->setText(tr("Import a video to start."));
     } else {
-        outputInfo_->setText(summarize(s_, src_));
+        outputInfo_->setText(summarize(s_, src_, filtersRunnable_));
     }
     QString warn;
     if (const auto it = encoderFailures_.find(QString::fromStdString(s_.codec));
@@ -1502,7 +1516,7 @@ void ControlPanel::refreshSummaries() {
     } else if (!filtersRunnable_ && !filterNames.isEmpty()) {
         warn = tr("Shader / VapourSynth filters only run with the GLSL Shader or VapourSynth "
                   "engine. With the current engine they will be skipped.");
-    } else if (hasClip_ && src_.valid() && isPassthrough(s_, src_)) {
+    } else if (hasClip_ && src_.valid() && isPassthrough(s_, src_, filtersRunnable_)) {
         warn = tr("No enhancements are on; export will only re-encode the video.");
     }
     warning_->setText(warn);

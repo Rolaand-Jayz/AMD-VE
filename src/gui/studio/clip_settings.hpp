@@ -113,7 +113,11 @@ QSize outputSizeFor(const ClipSettings& s, const SourceInfo& src);
 bool upscales(const ClipSettings& s, const SourceInfo& src);
 
 // The enhancement stages these settings ask for (planner reorders them).
-std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const SourceInfo& src);
+// `scriptEngine`: the GLSL Shader or VapourSynth engine runs the job. Those
+// replace the color stage with a fixed automatic levels pass, so Color being
+// on is all it takes there; the sliders are not read.
+std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const SourceInfo& src,
+                                               bool scriptEngine = false);
 
 // Catalog filters (GLSL / VapourSynth) these settings ask for.
 std::vector<ave::ActiveFilter> buildFilters(const ClipSettings& s);
@@ -127,13 +131,13 @@ ave::SourcePrepOptions buildPrepOptions(const ClipSettings& s,
                                         double trimEndSec);
 
 // True when nothing would change the video at all.
-bool isPassthrough(const ClipSettings& s, const SourceInfo& src);
+bool isPassthrough(const ClipSettings& s, const SourceInfo& src, bool scriptEngine = false);
 
 // Value (0..100) of one dial of the chosen upscale model.
 int upscaleDialValue(const ClipSettings& s, const ave::ModelDial& dial);
 
 // One-line description, e.g. "3840×2160 · 60 fps · Denoise, Sharpen".
-QString summarize(const ClipSettings& s, const SourceInfo& src);
+QString summarize(const ClipSettings& s, const SourceInfo& src, bool scriptEngine = false);
 
 // File extension → codec compatibility (e.g. ProRes needs .mov/.mkv).
 bool containerSupportsCodec(const std::string& container, const std::string& codec);

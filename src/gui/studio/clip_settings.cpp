@@ -268,7 +268,8 @@ bool upscales(const ClipSettings& s, const SourceInfo& src) {
     return outputSizeFor(s, src) != QSize(src.width, src.height);
 }
 
-std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const SourceInfo& src) {
+std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const SourceInfo& src,
+                                               bool scriptEngine) {
     std::vector<ave::EnhancementStage> stages;
 
     if (s.enhance) {
@@ -292,7 +293,7 @@ std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const Sour
         }
     }
 
-    if (colorChanged(s)) {
+    if (colorChanged(s) || (scriptEngine && s.color)) {
         ave::EnhancementStage stage;
         stage.kind = ave::StageKind::ColorFix;
         // Every slider reads 1.00 at neutral. Contrast, saturation and gamma
@@ -358,7 +359,8 @@ std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const Sour
         stage.kind = ave::StageKind::Interpolate;
         stage.params["fps"] = static_cast<std::int64_t>(s.targetFps);
         stage.params["scene_detect"] = s.sceneDetect;
-        setModel(stage, s.interpolateModel);
+        // No model is attached: no engine runs the interpolation models yet,
+        // and a stage that names one is sent to an engine that cannot run it.
         stages.push_back(std::move(stage));
     }
     return stages;
@@ -399,12 +401,12 @@ ave::SourcePrepOptions buildPrepOptions(const ClipSettings& s,
     return o;
 }
 
-bool isPassthrough(const ClipSettings& s, const SourceInfo& src) {
-    return buildStages(s, src).empty() && buildFilters(s).empty() &&
+bool isPassthrough(const ClipSettings& s, const SourceInfo& src, bool scriptEngine) {
+    return buildStages(s, src, scriptEngine).empty() && buildFilters(s).empty() &&
            finishingFilter(s).empty() && !s.deinterlace && !s.stabilize;
 }
 
-QString summarize(const ClipSettings& s, const SourceInfo& src) {
+QString summarize(const ClipSettings& s, const SourceInfo& src, bool scriptEngine) {
     QStringList parts;
     if (const QSize out = outputSizeFor(s, src); out.isValid()) {
         parts << QStringLiteral("%1×%2").arg(out.width()).arg(out.height());
@@ -425,7 +427,7 @@ QString summarize(const ClipSettings& s, const SourceInfo& src) {
             }
         }
     }
-    if (colorChanged(s)) fx << QStringLiteral("Color");
+    if (colorChanged(s) || (scriptEngine && s.color)) fx << QStringLiteral("Color");
     if (s.stereo) fx << QStringLiteral("3D");
     if (s.grain) fx << QStringLiteral("Grain");
     const auto extra = std::count_if(s.extraFilters.begin(), s.extraFilters.end(),
