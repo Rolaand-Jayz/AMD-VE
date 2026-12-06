@@ -25,6 +25,7 @@
 
 #include "ave/frame_io.hpp"
 #include "ave/filter_catalog.hpp"
+#include "ave/encoder_args.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/process_progress.hpp"
 #include "ave/stage.hpp"
@@ -331,6 +332,18 @@ StageResult GlslShaderBackend::processVideoFile(
         if (directOutputEncode) {
             cmd << "-i " << process_observer::quoteShellArg(inputVideo) << ' ';
         }
+        EncoderArgs encoder;
+        if (directOutputEncode) {
+            EncoderRequest request;
+            request.codec = opts.outputCodec;
+            request.crf = opts.outputCrf;
+            request.preset = opts.outputPreset;
+            request.profile = opts.outputProfile;
+            request.threads = opts.outputThreads;
+            EncoderArgs encoderArgs = buildEncoderArgs(request);
+            encoder = std::move(encoderArgs);
+        }
+        cmd << joinShellArgs(encoder.global);
         cmd << "-vf \"";
         for (std::size_t i = 0; i < shaderPaths.size(); ++i) {
             if (i > 0) { cmd << ","; }
@@ -340,22 +353,15 @@ StageResult GlslShaderBackend::processVideoFile(
             }
         }
         if (directOutputEncode) {
-            cmd << ",format=yuv420p";
+            cmd << ',' << (encoder.pixelFilters.empty() ? std::string("format=yuv420p")
+                                                        : encoder.pixelFilters);
         }
         cmd << "\" ";
 
         if (directOutputEncode) {
             cmd << "-map 0:v:0 -map 1:a? "
-                << "-c:v " << opts.outputCodec << ' '
-                << "-crf " << opts.outputCrf << ' '
-                << "-preset " << opts.outputPreset << ' ';
-            if (!opts.outputProfile.empty()) {
-                cmd << "-profile:v " << opts.outputProfile << ' ';
-            }
-            if (opts.outputThreads > 0) {
-                cmd << "-threads " << opts.outputThreads << ' ';
-            }
-            cmd << "-c:a copy -shortest ";
+                << joinShellArgs(encoder.codec)
+                << "-c:a copy -shortest ";
         } else {
             cmd << "-map 0:v:0 -map 0:a? "
                 << "-c:v libx264 -crf 0 -preset ultrafast -c:a copy ";

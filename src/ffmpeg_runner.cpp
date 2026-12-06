@@ -25,6 +25,7 @@
 #endif
 
 #include "ave/backend.hpp"
+#include "ave/encoder_args.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/stage.hpp"
 #include "ave/types.hpp"
@@ -902,6 +903,25 @@ bool encodeWithAiProcessing(const VideoJob& job,
             pendingFilters.clear();
         }
 
+        // A scaling restoration model may already have delivered the
+        // requested size; running the upscaler again would enlarge the frames
+        // only to shrink them back.
+        if (stage.kind == StageKind::Upscale) {
+            std::int64_t targetW = 0;
+            std::int64_t targetH = 0;
+            if (tryGetInt(stage.params, "width", targetW) && tryGetInt(stage.params, "height", targetH) &&
+                targetW > 0 && targetH > 0) {
+                std::string probeError;
+                const auto current = probeVideo(currentVideoPath, probeError);
+                if (current.has_value() && current->width == targetW && current->height == targetH) {
+                    std::cout << "[ai-pipeline] upscale → skipped: input is already "
+                              << targetW << "x" << targetH << std::endl;
+                    ++aiStagesDone;
+                    continue;
+                }
+            }
+        }
+
         // Run AI inference
         std::string aiOutputVideo = makeTempVideo();
         const bool directOutputEncode = canDirectEncodeFinalFromBackend(i);
@@ -1024,15 +1044,24 @@ bool encodeWithAiProcessing(const VideoJob& job,
 
     if (progressCb) progressCb(0, 85, "Encoding final video\u2026");
 
+    EncoderRequest encoderRequest;
+    encoderRequest.codec = job.encode.codec;
+    encoderRequest.crf = job.encode.crf;
+    encoderRequest.preset = job.encode.preset;
+    encoderRequest.profile = job.encode.profile;
+    encoderRequest.threads = job.encode.threads;
+    const EncoderArgs encoder = buildEncoderArgs(encoderRequest);
+
     std::ostringstream encCmd;
     encCmd << "ffmpeg -y -hide_banner -loglevel error -progress - "
+           << joinShellArgs(encoder.global)
            << "-i " << quoteArg(currentVideoPath) << ' ';
 
     if (currentVideoPath != job.inputPath) {
         encCmd << "-i " << quoteArg(job.inputPath) << ' ';
     }
 
-    const std::string postChain = joinFilters(postFilters);
+    const std::string postChain = appendPixelFilters(joinFilters(postFilters), encoder.pixelFilters);
     encCmd << "-vf " << quoteArg(postChain) << ' ';
 
     encCmd << "-r " << probe->fps << ' ';
@@ -1043,16 +1072,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
         encCmd << "-map 0:v:0 -map 0:a? ";
     }
     
-    encCmd << "-c:v " << job.encode.codec << ' '
-           << "-crf " << job.encode.crf << ' '
-           << "-preset " << job.encode.preset << ' ';
-    if (!job.encode.profile.empty()) {
-        encCmd << "-profile:v " << job.encode.profile << ' ';
-    }
-    if (job.encode.threads > 0) {
-        encCmd << "-threads " << job.encode.threads << ' ';
-    }
-    encCmd << "-c:a copy -shortest "
+    encCmd << joinShellArgs(encoder.codec)
+           << "-c:a copy -shortest "
            << quoteArg(job.outputPath);
 
     return runFfmpegWithProgress(encCmd.str(), "encode-video",
@@ -1075,7 +1096,8 @@ bool FfmpegRunner::encode(const VideoJob& job,
                           IAcceleratorBackend* backend,
                           std::string& error) const {
     if (!validateFfmpegToken(job.encode.codec, "codec", false, error) ||
-        !validateFfmpegToken(job.encode.preset, "preset", false, error) ||
+        // Empty preset = the encoder's default (GPU encoders have no x264-style presets).
+        !validateFfmpegToken(job.encode.preset, "preset", true, error) ||
         !validateFfmpegToken(job.encode.profile, "profile", true, error)) {
         return false;
     }
@@ -1125,8 +1147,17 @@ bool FfmpegRunner::encode(const VideoJob& job,
         if (progressCb) progressCb(0, static_cast<int>(frac * 100.0f + 0.5f), msg);
     };
 
+    EncoderRequest encoderRequest;
+    encoderRequest.codec = job.encode.codec;
+    encoderRequest.crf = job.encode.crf;
+    encoderRequest.preset = job.encode.preset;
+    encoderRequest.profile = job.encode.profile;
+    encoderRequest.threads = job.encode.threads;
+    const EncoderArgs encoder = buildEncoderArgs(encoderRequest);
+
     std::ostringstream cmd;
     cmd << "ffmpeg -y -hide_banner -loglevel error -progress - "
+        << joinShellArgs(encoder.global)
         << "-i " << quoteArg(job.inputPath) << ' ';
 
     // Limit duration for preview mode
@@ -1134,21 +1165,14 @@ bool FfmpegRunner::encode(const VideoJob& job,
         cmd << "-t " << job.previewDurationSec << ' ';
     }
 
-    if (!filters.empty()) {
-        const std::string chain = joinFilters(filters);
+    const std::string chain =
+        appendPixelFilters(filters.empty() ? std::string() : joinFilters(filters), encoder.pixelFilters);
+    if (!chain.empty()) {
         cmd << "-vf " << quoteArg(chain) << ' ';
     }
 
     cmd << "-map 0:v:0 -map 0:a? ";
-    cmd << "-c:v " << job.encode.codec << ' ';
-    cmd << "-crf " << job.encode.crf << ' ';
-    cmd << "-preset " << job.encode.preset << ' ';
-    if (job.encode.threads > 0) {
-        cmd << "-threads " << job.encode.threads << ' ';
-    }
-    if (!job.encode.profile.empty()) {
-        cmd << "-profile:v " << job.encode.profile << ' ';
-    }
+    cmd << joinShellArgs(encoder.codec);
     cmd << "-c:a copy ";
     cmd << quoteArg(job.outputPath);
 

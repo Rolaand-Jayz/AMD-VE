@@ -327,6 +327,8 @@ add_library(ave_core
     src/runtime_paths.cpp
     src/runtime_diagnostics.cpp
     src/scene_detector.cpp
+    src/source_prep.cpp
+    src/encoder_args.cpp
     src/stage.cpp
     src/telemetry.cpp
     src/tensor_contract.cpp
@@ -571,6 +573,25 @@ target_include_directories(process_loop_tests PRIVATE include)
 target_compile_definitions(process_loop_tests PRIVATE ${AVE_COMPILE_DEFS})
 ave_add_warnings(process_loop_tests)
 add_test(NAME process_loop_tests COMMAND process_loop_tests)
+
+add_executable(source_prep_tests
+    tests/source_prep_tests.cpp
+    src/source_prep.cpp
+    src/encoder_args.cpp
+)
+target_include_directories(source_prep_tests PRIVATE include)
+target_compile_definitions(source_prep_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(source_prep_tests)
+add_test(NAME source_prep_tests COMMAND source_prep_tests)
+
+add_executable(encoder_args_tests
+    tests/encoder_args_tests.cpp
+    src/encoder_args.cpp
+)
+target_include_directories(encoder_args_tests PRIVATE include)
+target_compile_definitions(encoder_args_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(encoder_args_tests)
+add_test(NAME encoder_args_tests COMMAND encoder_args_tests)
 
 add_executable(process_observer_tests
     tests/process_observer_tests.cpp
