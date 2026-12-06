@@ -30,6 +30,7 @@ class ToggleSwitch final : public QAbstractButton {
     void enterEvent(QEnterEvent* e) override;
     void leaveEvent(QEvent* e) override;
     void resizeEvent(QResizeEvent* e) override;
+    void checkStateSet() override;
 
   private:
     void init();

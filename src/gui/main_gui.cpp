@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QStringList>
 #include <QColor>
 #include <QIcon>
 #include <QLinearGradient>
@@ -8,6 +9,8 @@
 #include <QPixmap>
 
 #include "main_window.hpp"
+#include "studio/studio_theme.hpp"
+#include "studio/studio_window.hpp"
 
 namespace {
 
@@ -118,8 +121,30 @@ int main(int argc, char** argv) {
     QApplication::setApplicationDisplayName(QStringLiteral("AMD Video Enhancer"));
     const QIcon icon = buildAppIcon();
     app.setWindowIcon(icon);
-    MainWindow window;
+
+    // `--classic` opens the original pipeline editor; any other arguments
+    // are videos to import into the studio window.
+    QStringList args = QApplication::arguments();
+    args.removeFirst();
+    if (args.contains(QStringLiteral("--classic"))) {
+        MainWindow window;
+        window.setWindowIcon(icon);
+        window.show();
+        return app.exec();
+    }
+
+    studio::theme::apply(app);
+    studio::StudioWindow window;
     window.setWindowIcon(icon);
     window.show();
+    QStringList files;
+    for (const QString& a : args) {
+        if (!a.startsWith(QLatin1String("--"))) {
+            files << a;
+        }
+    }
+    if (!files.isEmpty()) {
+        window.importFiles(files);
+    }
     return app.exec();
 }

@@ -481,6 +481,26 @@ if(AVE_BUILD_GUI)
             src/gui/toggle_switch.hpp
             src/gui/filter_browser.cpp
             src/gui/filter_browser.hpp
+            src/gui/studio/clip_settings.cpp
+            src/gui/studio/clip_settings.hpp
+            src/gui/studio/compare_viewer.cpp
+            src/gui/studio/compare_viewer.hpp
+            src/gui/studio/control_panel.cpp
+            src/gui/studio/control_panel.hpp
+            src/gui/studio/log_capture.cpp
+            src/gui/studio/log_capture.hpp
+            src/gui/studio/media_list.cpp
+            src/gui/studio/media_list.hpp
+            src/gui/studio/media_tools.cpp
+            src/gui/studio/media_tools.hpp
+            src/gui/studio/studio_theme.cpp
+            src/gui/studio/studio_theme.hpp
+            src/gui/studio/studio_window.cpp
+            src/gui/studio/studio_window.hpp
+            src/gui/studio/task_runner.cpp
+            src/gui/studio/task_runner.hpp
+            src/gui/studio/timeline_widget.cpp
+            src/gui/studio/timeline_widget.hpp
         )
         target_include_directories(ave_gui PRIVATE src/gui)
         target_link_libraries(ave_gui PRIVATE ave_core Qt6::Widgets)
