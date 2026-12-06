@@ -11,6 +11,7 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDateTime>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -36,6 +37,9 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSplitter>
+#include <QEventLoop>
+#include <QPointer>
+#include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -231,7 +235,15 @@ StudioWindow::StudioWindow(QWidget* parent) : QMainWindow(parent) {
 
     QTimer::singleShot(0, this, [this]() {
         loadSession();
+        sessionLoaded_ = true;
+        if (!pendingImports_.isEmpty()) {
+            const QStringList pending = pendingImports_;
+            pendingImports_.clear();
+            importFiles(pending);
+        }
+        removeStaleWorkDirs();
         probeEncoders();
+        probeEngines();
         log(tr("Ready. Import videos with Ctrl+I or drop them on the window."));
     });
 }
@@ -763,6 +775,13 @@ void StudioWindow::openImportDialog() {
 }
 
 void StudioWindow::importFiles(const QStringList& paths) {
+    if (!sessionLoaded_) {
+        // Files from the command line arrive before the saved session is
+        // read. Adding them now would save a session holding only them and
+        // lose the rest; they are added right after the session instead.
+        pendingImports_ += paths;
+        return;
+    }
     QString firstNew;
     int skipped = 0;
     for (const QString& raw : paths) {
@@ -830,6 +849,9 @@ QString StudioWindow::addClip(const QString& path, const ClipSettings* settings,
             clip.settings.profile.clear();
         }
     }
+    // Defaults from Preferences or an older session may not fit the encoder
+    // (a preset or container it does not have).
+    normalizeEncoderSettings(clip.settings);
     clips_.push_back(clip);
 
     auto* item = new QListWidgetItem(QFileInfo(path).fileName());
@@ -1493,7 +1515,21 @@ bool StudioWindow::buildTask(const Clip& clip, bool preview, double start, doubl
         // Previews favour speed with near-lossless quality: the GPU encoder
         // when it works here, else x264's fastest presets.
         job.encode.profile.clear();
-        if (encodersOk_.contains(QStringLiteral("h264_vaapi"))) {
+        // The GPU's H.264 encoder stops at 4096x2304 (H.264 level 5.2);
+        // larger previews, e.g. full side-by-side 3D of a 4K frame, go to x264.
+        QSize frame = outputSizeFor(s, clip.info);
+        if (!frame.isValid()) {
+            frame = QSize(clip.info.width, clip.info.height);
+        }
+        if (s.stereo) {
+            if (s.stereoFormat == "full_sbs" || s.stereoFormat == "cross_eyed") {
+                frame.setWidth(frame.width() * 2);
+            } else if (s.stereoFormat == "full_tb") {
+                frame.setHeight(frame.height() * 2);
+            }
+        }
+        const bool fitsGpuH264 = frame.width() <= 4096 && frame.height() <= 2304;
+        if (fitsGpuH264 && encodersOk_.contains(QStringLiteral("h264_vaapi"))) {
             job.encode.codec = "h264_vaapi";
             job.encode.crf = 14;
             job.encode.preset.clear();
@@ -1687,7 +1723,7 @@ StudioWindow::ExportItem* StudioWindow::exportById(const QString& id) {
 }
 
 void StudioWindow::scheduleNext() {
-    if (rendering() || paused_) {
+    if (rendering() || paused_ || closing_) {
         return;
     }
     // Previews first: they are short and the user is waiting to look.
@@ -1960,6 +1996,7 @@ void StudioWindow::restorePreviewSettings(const QString& id) {
     ClipSettings restored = p->settings;
     restored.outputDir = clip->settings.outputDir;
     restored.suffix = clip->settings.suffix;
+    normalizeEncoderSettings(restored);
     clip->settings = restored;
     if (clip->id == currentClipId_) {
         panel_->setSettings(clip->settings, clip->info);
@@ -2232,6 +2269,68 @@ void StudioWindow::probeEncoders() {
     }
 }
 
+void StudioWindow::probeEngines() {
+    // Engines that cannot run on this system are grayed out in the list
+    // instead of failing a render later. Probing starts external tools, so
+    // it runs off the UI thread.
+    QPointer<StudioWindow> self(this);
+    std::thread([self]() {
+        ave::BackendManager manager;
+        const auto infos = manager.probeBackends();
+        QMetaObject::invokeMethod(qApp, [self, infos]() {
+            if (!self) return;
+            auto* model = qobject_cast<QStandardItemModel*>(self->engineCombo_->model());
+            if (model == nullptr) return;
+            bool currentUnavailable = false;
+            for (const auto& info : infos) {
+                const int i = self->engineCombo_->findData(static_cast<int>(info.type));
+                if (i < 0) continue;
+                if (auto* item = model->item(i)) {
+                    item->setEnabled(info.available);
+                }
+                self->engineCombo_->setItemData(
+                    i,
+                    info.available ? QString()
+                                   : tr("Not available on this system: %1")
+                                         .arg(QString::fromStdString(info.detail)),
+                    Qt::ToolTipRole);
+                if (!info.available && i == self->engineCombo_->currentIndex()) {
+                    currentUnavailable = true;
+                }
+            }
+            if (currentUnavailable) {
+                self->log(tr("The %1 engine is not available on this system; using Auto.")
+                              .arg(self->engineCombo_->currentText()));
+                self->engineCombo_->setCurrentIndex(0);
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void StudioWindow::removeStaleWorkDirs() {
+    // A render's scratch folder is removed when the render ends. One left by
+    // a Studio that crashed or was killed holds lossless intermediates and
+    // would stay forever. Each folder names its owner (TaskRunner writes
+    // owner.pid); it is removed when that process is gone.
+    const QDir cache(cacheDir());
+    const auto entries = cache.entryInfoList({QStringLiteral("work-*")},
+                                             QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo& entry : entries) {
+        bool ownerAlive = false;
+        QFile pidFile(entry.absoluteFilePath() + QStringLiteral("/owner.pid"));
+        if (pidFile.open(QIODevice::ReadOnly)) {
+            const qint64 pid = pidFile.readAll().trimmed().toLongLong();
+            ownerAlive = TaskRunner::processExists(pid);
+        } else {
+            // No owner recorded: only clear it once it is clearly abandoned.
+            ownerAlive = entry.lastModified().secsTo(QDateTime::currentDateTime()) < 24 * 3600;
+        }
+        if (!ownerAlive) {
+            QDir(entry.absoluteFilePath()).removeRecursively();
+        }
+    }
+}
+
 void StudioWindow::requestTelemetry() {
     if (telemetryInFlight_ || !rendering()) return;
     telemetryInFlight_ = true;
@@ -2250,6 +2349,9 @@ void StudioWindow::requestTelemetry() {
 }
 
 void StudioWindow::saveSession() const {
+    if (!sessionLoaded_) {
+        return;  // nothing read yet: writing now would wipe the saved session
+    }
     QJsonArray clips;
     for (const auto& c : clips_) {
         QJsonObject o;
@@ -2324,12 +2426,33 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     if (playing_) stopPlayback();
-    runner_->cancel();
+    // Nothing queued may start once the running render stops, also when
+    // another window keeps the application alive.
+    closing_ = true;
     saveSession();
     appSettings_.save();
+    if (runner_->isRunning()) {
+        // Let the render stop on its own, so it removes its unfinished
+        // output and scratch files. If it does not react in time (a model
+        // compile cannot be interrupted), remove them here.
+        statusQueue_->setText(tr("Stopping the render…"));
+        setEnabled(false);
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        connect(runner_, &TaskRunner::finished, &loop, &QEventLoop::quit, Qt::QueuedConnection);
+        runner_->cancel();
+        timeout.start(10000);
+        loop.exec();
+        if (runner_->isRunning()) {
+            runner_->abandon();
+        }
+        setEnabled(true);
+    }
     // Previews live in the cache and are only meaningful for this session.
     for (const auto& p : previews_) {
-        if (p.status != ItemStatus::Running) QFile::remove(p.outputPath);
+        QFile::remove(p.outputPath);
     }
     event->accept();
 }

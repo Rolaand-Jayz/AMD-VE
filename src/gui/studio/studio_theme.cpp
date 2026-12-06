@@ -93,6 +93,9 @@ QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
 }
 QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover { border-color: #444851; }
 QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #f26b1d; }
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    color: #5d616a; background: #1f2024; border-color: #2a2c31;
+}
 QComboBox::drop-down { border: none; width: 20px; }
 QComboBox QAbstractItemView {
     background: #23252a; border: 1px solid #33363c; selection-background-color: #3a2a20;

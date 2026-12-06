@@ -1,9 +1,11 @@
 #include "task_runner.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <thread>
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -71,6 +73,12 @@ bool TaskRunner::start(const RenderTask& task, QString& error) {
     if (const QString outDir = QFileInfo(task_.outputPath).absolutePath(); !QDir().mkpath(outDir)) {
         error = tr("Cannot create output folder %1").arg(outDir);
         return false;
+    }
+
+    // Names this process as the folder's owner, so a later start of Studio
+    // can tell a folder in use from one a crash left behind.
+    if (QFile owner(task_.workDir + QStringLiteral("/owner.pid")); owner.open(QIODevice::WriteOnly)) {
+        owner.write(QByteArray::number(QCoreApplication::applicationPid()));
     }
 
     const QFileInfo outputBefore(task_.outputPath);
@@ -224,6 +232,13 @@ void TaskRunner::runFfmpeg(const std::vector<std::string>& argv, Phase phase,
             finish(false, tr("Could not start ffmpeg. Is it installed and on PATH?"));
         }
     });
+    // A pass that starts while the render is paused (the pause came during
+    // the step before it) stays stopped until the render is resumed.
+    connect(proc, &QProcess::started, this, [this, proc]() {
+        if (paused_ && process_ == proc && proc->processId() > 0) {
+            ::kill(static_cast<pid_t>(proc->processId()), SIGSTOP);
+        }
+    });
     proc->start(QString::fromStdString(argv.front()), toArgs(argv));
 }
 
@@ -307,6 +322,43 @@ void TaskRunner::runFinishingPass(const QString& inputPath) {
     runFfmpeg(argv, Phase::Finish, [this]() { finish(true, QString()); });
 }
 
+void TaskRunner::removeUnfinishedOutput() {
+    // Don't leave a half-written output behind. A file that was already
+    // there and that this render never got to touch stays.
+    const QFileInfo outputNow(task_.outputPath);
+    const bool untouched = outputExistedBefore_ && outputNow.exists()
+        && outputNow.lastModified() == outputModifiedBefore_
+        && outputNow.size() == outputSizeBefore_;
+    if (!untouched) {
+        QFile::remove(task_.outputPath);
+    }
+}
+
+void TaskRunner::abandon() {
+    if (!running_) {
+        return;
+    }
+    cancel();
+    if (alive_) {
+        alive_->store(false);  // the render thread's late callbacks are ignored
+    }
+    if (process_ != nullptr) {
+        process_->disconnect(this);
+        process_->waitForFinished(2000);
+    }
+    running_ = false;
+    paused_ = false;
+    removeUnfinishedOutput();
+    cleanup();
+}
+
+bool TaskRunner::processExists(qint64 pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+}
+
 void TaskRunner::finish(bool ok, const QString& error) {
     if (!running_) {
         return;
@@ -315,15 +367,7 @@ void TaskRunner::finish(bool ok, const QString& error) {
     paused_ = false;
     const bool wasCancelled = cancelled_;
     if (!ok) {
-        // Don't leave a half-written output behind. A file that was already
-        // there and that this render never got to touch stays.
-        const QFileInfo outputNow(task_.outputPath);
-        const bool untouched = outputExistedBefore_ && outputNow.exists()
-            && outputNow.lastModified() == outputModifiedBefore_
-            && outputNow.size() == outputSizeBefore_;
-        if (!untouched) {
-            QFile::remove(task_.outputPath);
-        }
+        removeUnfinishedOutput();
     } else {
         reportPhase(Phase::Finish, 1.0, tr("Done"));
     }

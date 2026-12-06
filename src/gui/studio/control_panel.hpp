@@ -41,6 +41,10 @@ struct EncoderSpec {
 };
 const std::vector<EncoderSpec>& encoderSpecs();
 const EncoderSpec* findEncoder(const QString& id);
+// Brings profile, speed preset, quality and container in line with what the
+// chosen encoder offers, the way the Export section shows them. True when
+// something changed.
+bool normalizeEncoderSettings(ClipSettings& s);
 
 // ── Collapsible section with optional enable switch ──────────────
 class CollapsibleSection final : public QWidget {
@@ -53,6 +57,8 @@ class CollapsibleSection final : public QWidget {
     void setSummary(const QString& text);
     void setSwitchChecked(bool on);
     bool switchChecked() const;
+    /// Grays out the whole section, its on/off switch included.
+    void setOffered(bool offered);
 
   signals:
     void switchToggled(bool on);
@@ -126,6 +132,7 @@ class ControlPanel final : public QWidget {
     void refreshUpscaleDials();
     void refreshEnhanceRows();
     bool enhanceStrengthAdjustable(ave::StageKind kind) const;
+    bool stereoRunnable() const;
     void fillModelCombo(QComboBox* combo, ave::StageKind kind, const std::string& selected);
     void loadIntoWidgets();
     void refreshEncoderDependentWidgets();

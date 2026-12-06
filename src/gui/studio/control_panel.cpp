@@ -147,6 +147,28 @@ const EncoderSpec* findEncoder(const QString& id) {
     return nullptr;
 }
 
+bool normalizeEncoderSettings(ClipSettings& s) {
+    const EncoderSpec* spec = findEncoder(QString::fromStdString(s.codec));
+    if (spec == nullptr) {
+        return false;
+    }
+    const ClipSettings before = s;
+    if (!spec->profileValues.contains(QString::fromStdString(s.profile))) {
+        s.profile = spec->profileValues.value(0).toStdString();
+    }
+    if (!spec->presets.contains(QString::fromStdString(s.preset))) {
+        s.preset = (spec->presets.contains(spec->defaultPreset) ? spec->defaultPreset
+                                                                 : spec->presets.value(0))
+                       .toStdString();
+    }
+    s.crf = std::clamp(s.crf, 0, spec->crfMax);
+    if (!spec->containers.contains(QString::fromStdString(s.container))) {
+        s.container = spec->containers.value(0).toStdString();
+    }
+    return s.profile != before.profile || s.preset != before.preset || s.crf != before.crf
+        || s.container != before.container;
+}
+
 // ── CollapsibleSection ───────────────────────────────────────────
 
 CollapsibleSection::CollapsibleSection(const QString& title, bool hasSwitch, QWidget* parent)
@@ -230,6 +252,13 @@ void CollapsibleSection::setSwitchChecked(bool on) {
 
 bool CollapsibleSection::switchChecked() const {
     return switch_ == nullptr || switch_->isChecked();
+}
+
+void CollapsibleSection::setOffered(bool offered) {
+    bodyWidget_->setEnabled(offered);
+    if (switch_ != nullptr) {
+        switch_->setEnabled(offered);
+    }
 }
 
 bool CollapsibleSection::eventFilter(QObject* watched, QEvent* event) {
@@ -554,6 +583,9 @@ void ControlPanel::buildFrameRateSection(QVBoxLayout* into) {
     static_cast<QHBoxLayout*>(sceneRow->layout())->addWidget(sceneDetect_);
     sceneRow->setToolTip(tr("Don't blend frames across hard cuts."));
     b->addWidget(sceneRow);
+    interpModelCombo_->parentWidget()->setToolTip(
+        tr("Not available yet: frame-rate conversion uses FFmpeg's motion interpolation. No "
+           "engine runs the interpolation models in the catalog."));
     fpsNote_ = hint(QString(), this);
     b->addWidget(fpsNote_);
     into->addWidget(fpsSection_);
@@ -1008,7 +1040,14 @@ QWidget* ControlPanel::buildFooter() {
 void ControlPanel::setSettings(const ClipSettings& settings, const SourceInfo& source) {
     s_ = settings;
     src_ = source;
+    // What the Export rows show is what gets exported: settings that do not
+    // fit the encoder (a preset or container it does not have) are brought
+    // in line here and handed back, not just shown differently.
+    const bool normalized = normalizeEncoderSettings(s_);
     loadIntoWidgets();
+    if (normalized) {
+        emit settingsChanged();
+    }
 }
 
 void ControlPanel::setHasClip(bool hasClip, int clipCount) {
@@ -1087,6 +1126,14 @@ void ControlPanel::setFiltersRunnable(bool runnable) {
 void ControlPanel::setEngine(ave::BackendType engine) {
     engine_ = engine;
     refreshSummaries();
+}
+
+bool ControlPanel::stereoRunnable() const {
+#ifdef AVE_HAVE_MIGRAPHX
+    return engine_ == ave::BackendType::Auto || engine_ == ave::BackendType::MiGraphX;
+#else
+    return false;
+#endif
 }
 
 // True when the stage's strength is a real setting with the current engine
@@ -1278,7 +1325,8 @@ void ControlPanel::refreshEncoderDependentWidgets() {
     int pi = profileCombo_->findData(QString::fromStdString(s_.profile));
     profileCombo_->setCurrentIndex(pi >= 0 ? pi : 0);
     s_.profile = profileCombo_->currentData().toString().toStdString();
-    profileCombo_->parentWidget()->setVisible(spec->profileValues.size() > 1);
+    // A row with nothing to choose stays in place, grayed out.
+    profileCombo_->parentWidget()->setEnabled(spec->profileValues.size() > 1);
 
     speedCombo_->clear();
     for (const auto& p : spec->presets) {
@@ -1297,7 +1345,7 @@ void ControlPanel::refreshEncoderDependentWidgets() {
     }
     speedCombo_->setCurrentIndex(std::max(0, si));
     s_.preset = speedCombo_->currentData().toString().toStdString();
-    speedRow_->setVisible(spec->presets.size() > 1);
+    speedRow_->setEnabled(spec->presets.size() > 1);
 
     quality_->setRange(0, spec->crfMax);
     quality_->setValue(std::clamp(s_.crf, 0, spec->crfMax));
@@ -1305,7 +1353,10 @@ void ControlPanel::refreshEncoderDependentWidgets() {
     qualityValue_->setText(QStringLiteral("%1 · %2 %3")
                                .arg(qualityName(s_.crf, spec->crfMax), rateControlName(*spec))
                                .arg(s_.crf));
-    qualityRow_->setVisible(spec->usesCrf);
+    qualityRow_->setEnabled(spec->usesCrf);
+    if (!spec->usesCrf) {
+        qualityValue_->setText(tr("Not used by this encoder"));
+    }
 
     containerCombo_->clear();
     for (const auto& c : spec->containers) {
@@ -1339,8 +1390,9 @@ void ControlPanel::refreshSummaries() {
                                .arg(factor, 0, 'f', 2));
     }
     const bool showUpscaleModel = upscales(s_, src_) || s_.outputSize != OutputSize::Original;
-    upscaleModelCombo_->parentWidget()->setVisible(showUpscaleModel);
-    upscaleDialsBox_->setVisible(showUpscaleModel && !upscaleDialRows_.empty());
+    upscaleModelCombo_->parentWidget()->setEnabled(showUpscaleModel);
+    upscaleDialsBox_->setVisible(!upscaleDialRows_.empty());
+    upscaleDialsBox_->setEnabled(showUpscaleModel);
     refreshUpscaleDials();
 
     fpsNote_->clear();
@@ -1356,8 +1408,10 @@ void ControlPanel::refreshSummaries() {
         fpsSection_->setSummary(src_.fps > 0.0 ? tr("%1 fps").arg(src_.fps, 0, 'g', 4)
                                                : tr("Original"));
     }
-    interpModelCombo_->parentWidget()->setVisible(s_.interpolate);
-    sceneDetect_->parentWidget()->setVisible(s_.interpolate);
+    // No engine runs the interpolation models yet: frame-rate conversion is
+    // FFmpeg's motion interpolation, so the model choice is shown grayed out.
+    interpModelCombo_->parentWidget()->setEnabled(false);
+    sceneDetect_->parentWidget()->setEnabled(s_.interpolate);
     // Empty word-wrapped labels still reserve a line; hide them instead.
     sizeNote_->setVisible(!sizeNote_->text().isEmpty());
     fpsNote_->setVisible(!fpsNote_->text().isEmpty());
@@ -1382,9 +1436,24 @@ void ControlPanel::refreshSummaries() {
     if (s_.deinterlace) fixes << tr("Deinterlace");
     if (s_.stabilize) fixes << tr("Stabilize");
     fixesSection_->setSummary(fixes.isEmpty() ? tr("Off") : fixes.join(QStringLiteral(" · ")));
-    colorSection_->setSummary(s_.color ? tr("On") : tr("Off"));
+    // The two script engines replace the color stage with a fixed automatic
+    // levels pass, so the sliders have nothing to set there.
+    const bool colorAdjustable = !filtersRunnable_;
+    colorSection_->body()->parentWidget()->setEnabled(colorAdjustable);
+    colorSection_->body()->parentWidget()->setToolTip(
+        colorAdjustable ? QString()
+                        : tr("The GLSL Shader and VapourSynth engines apply automatic levels "
+                             "instead of these settings."));
+    colorSection_->setSummary(!s_.color ? tr("Off")
+                              : colorAdjustable ? tr("On") : tr("Automatic with this engine"));
     grainSection_->setSummary(s_.grain ? QString::number(s_.grainAmount) : tr("Off"));
-    stereoSection_->setSummary(s_.stereo ? stereoFormat_->currentText() : tr("Off"));
+    // 2D-to-3D needs the depth models, which only the MiGraphX engine runs.
+    const bool stereoOffered = stereoRunnable();
+    stereoSection_->setOffered(stereoOffered);
+    stereoSection_->setToolTip(stereoOffered ? QString()
+                                             : tr("Stereo 3D needs the MiGraphX engine (top bar)."));
+    stereoSection_->setSummary(!stereoOffered ? tr("Not with this engine")
+                               : s_.stereo ? stereoFormat_->currentText() : tr("Off"));
 
     QStringList filterNames;
     for (const auto& f : s_.extraFilters) {
@@ -1427,6 +1496,9 @@ void ControlPanel::refreshSummaries() {
         it != encoderFailures_.end()) {
         warn = tr("The %1 encoder failed a test encode on this system. Pick another encoder.")
                    .arg(spec ? spec->label : QString::fromStdString(s_.codec));
+    } else if (s_.stereo && !stereoRunnable()) {
+        warn = tr("Stereo 3D is on but only runs with the MiGraphX engine. Switch the engine "
+                  "(top bar) or turn Stereo 3D off before exporting.");
     } else if (!filtersRunnable_ && !filterNames.isEmpty()) {
         warn = tr("Shader / VapourSynth filters only run with the GLSL Shader or VapourSynth "
                   "engine. With the current engine they will be skipped.");

@@ -295,11 +295,14 @@ std::vector<ave::EnhancementStage> buildStages(const ClipSettings& s, const Sour
     if (colorChanged(s)) {
         ave::EnhancementStage stage;
         stage.kind = ave::StageKind::ColorFix;
+        // Every slider reads 1.00 at neutral. Contrast, saturation and gamma
+        // are factors and go through as they are; the engine takes brightness
+        // as an offset around 0 (-1..1) and vibrance as an intensity around 0.
         stage.params["contrast"] = s.contrast;
-        stage.params["brightness"] = s.brightness;
+        stage.params["brightness"] = s.brightness - 1.0;
         stage.params["saturation"] = s.saturation;
         stage.params["gamma"] = s.gamma;
-        stage.params["vibrance"] = s.vibrance;
+        stage.params["vibrance"] = s.vibrance - 1.0;
         stages.push_back(std::move(stage));
     }
 

@@ -213,6 +213,8 @@ class StudioWindow final : public QMainWindow {
     void log(const QString& line);
     void noteCompileLine(const QString& line);
     void probeEncoders();
+    void probeEngines();
+    void removeStaleWorkDirs();
     void requestTelemetry();
     void saveSession() const;
     void loadSession();
@@ -231,6 +233,9 @@ class StudioWindow final : public QMainWindow {
     int previewCounter_ = 0;
     std::optional<ActiveRender> active_;
     bool paused_ = false;
+    bool closing_ = false;        // the window is going away: start nothing new
+    bool sessionLoaded_ = false;  // the saved session has been read in
+    QStringList pendingImports_;  // files handed over before that
     bool playing_ = false;
     bool scrubbing_ = false;
     quint64 frameSerial_ = 0;

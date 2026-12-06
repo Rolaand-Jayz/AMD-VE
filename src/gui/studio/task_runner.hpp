@@ -47,6 +47,11 @@ class TaskRunner final : public QObject {
     void setPaused(bool paused);
     bool isPaused() const { return paused_; }
     bool isRunning() const { return running_; }
+    /// For a render that did not stop in time when the window closes: drops
+    /// it without waiting, removing its unfinished output and scratch folder.
+    void abandon();
+    /// True when a process with this id exists (also one of another user).
+    static bool processExists(qint64 pid);
     /// Frees the engine kept loaded between renders (GPU memory included).
     void releaseEngine();
     bool engineLoaded() const;
@@ -68,6 +73,7 @@ class TaskRunner final : public QObject {
                    std::function<void()> onSuccess);
     void reportPhase(Phase phase, double phaseFraction, const QString& message);
     void finish(bool ok, const QString& error);
+    void removeUnfinishedOutput();
     void cleanup();
 
     RenderTask task_;
