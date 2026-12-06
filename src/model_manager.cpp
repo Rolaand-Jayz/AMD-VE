@@ -25,6 +25,8 @@
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
+#  include <cerrno>
+#  include <csignal>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
@@ -40,6 +42,7 @@
 #include "ave/process_observer.hpp"
 #include "ave/runtime_diagnostics.hpp"
 #include "ave/runtime_paths.hpp"
+#include "onnx_wire.hpp"
 
 #ifdef AVE_HAVE_HIP
 #  include <hip/hip_runtime.h>
@@ -1388,12 +1391,112 @@ OnnxCompilePrep onnxCompilePrepFor(const std::filesystem::path& sourcePath) {
     return prep;
 }
 
-// Writes the prepared copy of `source` to `dest`. `steps` lists what was done,
-// for the log. False with `reason` set when a step that `prep` asks for cannot
-// be applied or a file cannot be read or written.
+// True when the serialized model keeps a weight in a file of its own beside
+// the model (a TensorProto with data_location EXTERNAL). Such a model only
+// loads from its own folder.
+bool onnxUsesExternalData(std::string_view modelBytes) {
+    using namespace onnx_wire;
+    std::vector<Field> modelFields;
+    if (!readFields(modelBytes, modelFields)) {
+        return false;
+    }
+    for (const auto& modelField : modelFields) {
+        if (modelField.number != 7 || modelField.wireType != kLengthDelimited) {
+            continue;
+        }
+        std::vector<Field> graphFields;
+        if (!readFields(modelField.payload, graphFields)) {
+            return false;
+        }
+        for (const auto& graphField : graphFields) {
+            if (graphField.number != 5 || graphField.wireType != kLengthDelimited) {
+                continue;
+            }
+            std::vector<Field> tensorFields;
+            if (!readFields(graphField.payload, tensorFields)) {
+                continue;
+            }
+            for (const auto& tensorField : tensorFields) {
+                if (tensorField.number == 14 && tensorField.wireType == kVarint
+                    && tensorField.varint == 1u) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool writeFileBytes(const std::filesystem::path& dest, const std::string& bytes) {
+    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out) {
+        std::error_code ec;
+        std::filesystem::remove(dest, ec);
+        return false;
+    }
+    return true;
+}
+
+constexpr const char* kPreparedCopyTag = ".ave-prepared.";
+
+// The file name of a prepared copy of `source`. It carries the process id and
+// a counter so two compiles of one model, in this process or another, never
+// write, compile or delete each other's copy.
+std::string preparedCopyFileName(const std::filesystem::path& source) {
+    static std::atomic<unsigned> counter{0};
+#if defined(__unix__) || defined(__APPLE__)
+    const long pid = static_cast<long>(getpid());
+#else
+    const long pid = 0;
+#endif
+    return source.filename().string() + kPreparedCopyTag + std::to_string(pid) + '.'
+         + std::to_string(counter.fetch_add(1));
+}
+
+// Removes prepared copies of `source` in `dir` that a process which no longer
+// exists left behind (the app was killed in the middle of a compile).
+void removeStalePreparedCopies(const std::filesystem::path& dir,
+                               const std::filesystem::path& source) {
+#if defined(__unix__) || defined(__APPLE__)
+    const std::string prefix = source.filename().string() + kPreparedCopyTag;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind(prefix, 0) != 0) {
+            continue;
+        }
+        long pid = 0;
+        try {
+            pid = std::stol(name.substr(prefix.size()));
+        } catch (...) {
+            continue;
+        }
+        if (pid <= 0 || pid == static_cast<long>(getpid())) {
+            continue;
+        }
+        if (kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {
+            std::error_code removeEc;
+            std::filesystem::remove(it->path(), removeEc);
+        }
+    }
+#else
+    (void)dir;
+    (void)source;
+#endif
+}
+
+// Writes the prepared copy of `source` and sets `written` to where it went:
+// beside the model, or in `fallbackDir` when the model's folder cannot be
+// written (models shipped with the app sit in a read-only folder) and the
+// model does not need its folder to load. `steps` lists what was done, for
+// the log. False with `reason` set when a step that `prep` asks for cannot be
+// applied or a file cannot be read or written.
 bool writePreparedOnnx(const std::filesystem::path& source,
-                       const std::filesystem::path& dest,
+                       const std::filesystem::path& fallbackDir,
                        const OnnxCompilePrep& prep,
+                       std::filesystem::path& written,
                        std::string& steps,
                        std::string& reason) {
     std::ifstream in(source, std::ios::binary);
@@ -1420,16 +1523,29 @@ bool writePreparedOnnx(const std::filesystem::path& source,
         bytes = std::move(*packed);
         steps += steps.empty() ? "packed 8-bit RGB output" : ", packed 8-bit RGB output";
     }
-    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    out.close();
-    if (!out) {
-        std::error_code ec;
-        std::filesystem::remove(dest, ec);
-        reason = "Cannot write " + dest.string() + '.';
+
+    const std::string fileName = preparedCopyFileName(source);
+    const std::filesystem::path besideModel = source.parent_path() / fileName;
+    removeStalePreparedCopies(source.parent_path(), source);
+    if (writeFileBytes(besideModel, bytes)) {
+        written = besideModel;
+        return true;
+    }
+    if (onnxUsesExternalData(bytes)) {
+        reason = "Cannot write " + besideModel.string() + ", and the model keeps weights in"
+                 " separate files, so its prepared copy has to sit in the same folder.";
         return false;
     }
-    return true;
+    std::error_code ec;
+    std::filesystem::create_directories(fallbackDir, ec);
+    removeStalePreparedCopies(fallbackDir, source);
+    const std::filesystem::path inFallback = fallbackDir / fileName;
+    if (writeFileBytes(inFallback, bytes)) {
+        written = inFallback;
+        return true;
+    }
+    reason = "Cannot write " + besideModel.string() + " or " + inFallback.string() + '.';
+    return false;
 }
 
 obs::ArtifactManifestFields buildArtifactManifestFields(const std::filesystem::path& sourcePath,
@@ -1973,7 +2089,8 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
 
     // Prepared model: when the manifest asks for the packed 8-bit output or
     // the fused activations, compile a changed copy of the model. The copy sits
-    // beside the model (so external weight files still resolve) and is removed
+    // beside the model (so external weight files still resolve), or with the
+    // compiled programs when the model's folder is read-only, and is removed
     // once the compile is over.
     std::filesystem::path compileOnnxPath = onnxPath;
     struct PreparedCopyGuard {
@@ -1989,11 +2106,11 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
     prep.packedRgbOutput = manifestFields.outputFormat == "rgb8";
     prep.fusedActivations = manifestFields.activations == "fused";
     if (prep.packedRgbOutput || prep.fusedActivations) {
-        std::filesystem::path preparedPath = onnxPath;
-        preparedPath += ".ave-prepared";
+        std::filesystem::path preparedPath;
         std::string steps;
         std::string prepReason;
-        if (!writePreparedOnnx(onnxPath, preparedPath, prep, steps, prepReason)) {
+        if (!writePreparedOnnx(onnxPath, mxrPath.parent_path(), prep, preparedPath, steps,
+                               prepReason)) {
             error = "Cannot prepare '" + onnxPath.string() + "' for compiling: " + prepReason
                   + " Set AVE_MIGRAPHX_RGB8_OUTPUT=0 and AVE_MIGRAPHX_FUSE_ACTIVATIONS=0 to"
                     " compile the model as it is.";
@@ -2004,10 +2121,12 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         std::cout << "[auto-compile] preparing '" << modelId << "': " << steps << std::endl;
     }
 
+    // The driver's arguments after the model path, kept apart from it: the
+    // failed-compile key names the source model, since the prepared copy's
+    // name differs from one compile to the next.
+    const std::string cmdHead = shellQuote(driverPath->string()) + " compile --onnx ";
     std::ostringstream cmd;
-    cmd << shellQuote(driverPath->string()) << " compile"
-        << " --onnx " << shellQuote(compileOnnxPath.string())
-        << " --gpu"
+    cmd << " --gpu"
         << " --output " << shellQuote(mxrPath.string());
     if (migraphxOffloadCopyEnabled()) {
         cmd << " --enable-offload-copy";
@@ -2063,17 +2182,22 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
     if (memoryLimited) {
         wrappedCmd << "prlimit --data=" << memoryLimitMb * 1024 * 1024 << ' ';
     }
+    const std::string driverCmd = cmdHead + shellQuote(compileOnnxPath.string()) + cmd.str();
     if (timeoutAvailable) {
-        wrappedCmd << "timeout --foreground " << timeoutSeconds << "s " << cmd.str();
+        wrappedCmd << "timeout --foreground " << timeoutSeconds << "s " << driverCmd;
     } else {
-        wrappedCmd << cmd.str();
+        wrappedCmd << driverCmd;
     }
     const auto compilerEnv = mergeEnvOverrides(
         bundledMiGraphXCompilerEnvOverrides(),
         driverEnv.overrides);
     const std::string cmdStr = wrappedCmd.str() + " 2>&1";
 
-    const std::string failedKey = failedCompileKey(cmd.str());
+    // The memory limit is part of the key: a compile that ran out of memory
+    // under one limit is worth another try under a different one.
+    const std::string failedKey = failedCompileKey(
+        cmdHead + shellQuote(onnxPath.string()) + cmd.str()
+        + " mem_limit_mb=" + std::to_string(memoryLimited ? memoryLimitMb : 0));
     if (std::string recorded; !retryFailedCompilesRequested() &&
                               knownFailedCompile(mxrPath, manifestFields, failedKey, recorded)) {
         error = "Skipped compiling '" + modelId + "': it already failed with this MIGraphX "

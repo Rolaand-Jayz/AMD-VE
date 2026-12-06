@@ -855,6 +855,9 @@ bool encodeWithAiProcessing(const VideoJob& job,
     for (std::size_t i = 0; i < orderedStages.size(); ++i)
         if (isAiProcessable(orderedStages[i], backend)) ++aiStageCount;
     int aiStagesDone = 0;
+    // Counts the AI stages a backend actually ran in this job (not the ones
+    // that fell back to an FFmpeg filter or were skipped).
+    int aiStagesProcessed = 0;
     bool finalOutputReady = false;
 
     auto canDirectEncodeFinalFromBackend = [&](std::size_t aiIdx) {
@@ -903,19 +906,25 @@ bool encodeWithAiProcessing(const VideoJob& job,
             pendingFilters.clear();
         }
 
-        // A scaling restoration model may already have delivered the
-        // requested size; running the upscaler again would enlarge the frames
-        // only to shrink them back.
-        if (stage.kind == StageKind::Upscale) {
+        // A scaling restoration model that ran earlier in this job may already
+        // have delivered the requested size; running the upscaler again would
+        // enlarge the frames only to shrink them back. A source that had the
+        // target size to begin with is still processed: the user asked for
+        // the upscale model's pass over it.
+        if (stage.kind == StageKind::Upscale && aiStagesProcessed > 0) {
             std::int64_t targetW = 0;
             std::int64_t targetH = 0;
             if (tryGetInt(stage.params, "width", targetW) && tryGetInt(stage.params, "height", targetH) &&
                 targetW > 0 && targetH > 0) {
                 std::string probeError;
                 const auto current = probeVideo(currentVideoPath, probeError);
-                if (current.has_value() && current->width == targetW && current->height == targetH) {
-                    std::cout << "[ai-pipeline] upscale → skipped: input is already "
-                              << targetW << "x" << targetH << std::endl;
+                const bool atTargetSize =
+                    current.has_value() && current->width == targetW && current->height == targetH;
+                const bool sourceAtTargetSize =
+                    probe->width == targetW && probe->height == targetH;
+                if (atTargetSize && !sourceAtTargetSize) {
+                    std::cout << "[ai-pipeline] upscale → skipped: an earlier stage already "
+                              << "delivered " << targetW << "x" << targetH << std::endl;
                     ++aiStagesDone;
                     continue;
                 }
@@ -969,6 +978,7 @@ bool encodeWithAiProcessing(const VideoJob& job,
                           << (directOutputEncode ? " (direct final encode)" : "")
                           << std::endl;
                 aiHandled = true;
+                ++aiStagesProcessed;
                 if (directOutputEncode) {
                     finalOutputReady = true;
                 }

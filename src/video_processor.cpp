@@ -373,12 +373,12 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
         if (backend) {
             std::cout << "[backend] reusing loaded " << backend->name()
                       << " (models already in GPU memory)" << std::endl;
-            if (!job.catalogFilters.empty()) {
-                if (auto* glsl = dynamic_cast<GlslShaderBackend*>(backend.get())) {
-                    glsl->setCatalogFilters(job.catalogFilters);
-                } else if (auto* vs = dynamic_cast<VapourSynthBackend*>(backend.get())) {
-                    vs->setCatalogFilters(job.catalogFilters);
-                }
+            // Always hand over this job's filters, an empty list included: the
+            // backend still holds the previous job's.
+            if (auto* glsl = dynamic_cast<GlslShaderBackend*>(backend.get())) {
+                glsl->setCatalogFilters(job.catalogFilters);
+            } else if (auto* vs = dynamic_cast<VapourSynthBackend*>(backend.get())) {
+                vs->setCatalogFilters(job.catalogFilters);
             }
         }
     }

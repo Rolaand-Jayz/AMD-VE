@@ -162,14 +162,17 @@ CompileOptions compileOptionsFromEnv() {
     // computes. AVE_MIGRAPHX_OFFLOAD_COPY=1 hands the copies back to MiGraphX.
     opts.offloadCopy = false;
 #endif
+    // Read the same way as migraphxOffloadCopyEnabled() in model_manager.cpp
+    // (any letter case; empty counts as unset): the two have to agree, or the
+    // model is compiled one way and run the other.
     if (const char* rawOffloadCopy = std::getenv("AVE_MIGRAPHX_OFFLOAD_COPY");
-        rawOffloadCopy != nullptr) {
+        rawOffloadCopy != nullptr && *rawOffloadCopy != '\0') {
         std::string value(rawOffloadCopy);
-        if (value == "0" || value == "false" || value == "False" ||
-            value == "off" || value == "OFF" || value == "no" || value == "NO") {
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (value == "0" || value == "false" || value == "off" || value == "no") {
             opts.offloadCopy = false;
-        } else if (value == "1" || value == "true" || value == "True" ||
-                   value == "on" || value == "ON" || value == "yes" || value == "YES") {
+        } else if (value == "1" || value == "true" || value == "on" || value == "yes") {
             opts.offloadCopy = true;
         } else {
             std::cerr << "[migraphx] WARNING: unsupported AVE_MIGRAPHX_OFFLOAD_COPY='"

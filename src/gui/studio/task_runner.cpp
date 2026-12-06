@@ -73,6 +73,11 @@ bool TaskRunner::start(const RenderTask& task, QString& error) {
         return false;
     }
 
+    const QFileInfo outputBefore(task_.outputPath);
+    outputExistedBefore_ = outputBefore.exists();
+    outputModifiedBefore_ = outputBefore.lastModified();
+    outputSizeBefore_ = outputBefore.size();
+
     const bool prep = task_.prep.needed();
     prepWeight_ = prep ? (task_.prep.stabilize ? 0.20 : 0.08) : 0.0;
     finishWeight_ = task_.finishingFilter.empty() ? 0.0 : 0.10;
@@ -310,8 +315,15 @@ void TaskRunner::finish(bool ok, const QString& error) {
     paused_ = false;
     const bool wasCancelled = cancelled_;
     if (!ok) {
-        // Don't leave a half-written output behind.
-        QFile::remove(task_.outputPath);
+        // Don't leave a half-written output behind. A file that was already
+        // there and that this render never got to touch stays.
+        const QFileInfo outputNow(task_.outputPath);
+        const bool untouched = outputExistedBefore_ && outputNow.exists()
+            && outputNow.lastModified() == outputModifiedBefore_
+            && outputNow.size() == outputSizeBefore_;
+        if (!untouched) {
+            QFile::remove(task_.outputPath);
+        }
     } else {
         reportPhase(Phase::Finish, 1.0, tr("Done"));
     }

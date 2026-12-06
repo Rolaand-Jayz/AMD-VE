@@ -297,12 +297,13 @@ Useful runtime tuning variables include:
 - `AVE_MIGRAPHX_MIOPEN_COMPILE_PARALLEL_LEVEL=<n>`
 - `AVE_MIGRAPHX_VISIBLE_DEVICES=<gpu-list>`
 
-The MiGraphX path compiles and runs models with speed-ups that leave the output unchanged. Each can be switched off to compare against the plain path (a model is recompiled when a compile-time switch changes):
+The MiGraphX path compiles and runs models with speed-ups that are meant to leave the picture as it was. With half-precision (fp16) models the GPU's 8-bit conversion gives the same bytes as the CPU's except, in rare cases, one step of difference in very dark values (below 1/16 of full brightness). Each speed-up can be switched off to compare against the plain path (a model is recompiled when a compile-time switch changes):
 
 - `AVE_MIGRAPHX_FUSE_ACTIVATIONS=0` — compile PReLU activations as the model has them instead of folding them into the convolutions
 - `AVE_MIGRAPHX_RGB8_OUTPUT=0` — return float frames and convert to 8-bit on the CPU instead of on the GPU
 - `AVE_MIGRAPHX_OFFLOAD_COPY=1` — let MiGraphX copy frames to and from the GPU instead of the app's own device buffers
 - `AVE_MIGRAPHX_OVERLAP_FRAMES=0` — finish each frame before the next one starts on the GPU
+- `AVE_DECODE_AHEAD=0` — decode each frame on the processing thread instead of on a thread of its own
 
 `AVE_VAAPI_DEVICE=/dev/dri/renderD<n>` picks the render node for VAAPI encoders (default: the AMD GPU with the most video memory).
 

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QObject>
@@ -74,6 +75,11 @@ class TaskRunner final : public QObject {
     bool running_ = false;
     bool paused_ = false;
     bool cancelled_ = false;
+    // The output file as it was before this render, so a failed render only
+    // removes what it wrote itself.
+    bool outputExistedBefore_ = false;
+    QDateTime outputModifiedBefore_;
+    qint64 outputSizeBefore_ = 0;
     QProcess* process_ = nullptr;
     QByteArray stdoutBuffer_;
     QString stderrTail_;
