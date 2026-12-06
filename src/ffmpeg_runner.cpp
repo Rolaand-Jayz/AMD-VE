@@ -17,14 +17,23 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <variant>
 #include <vector>
 
 #ifdef __unix__
+#  include <cerrno>
+#  include <csignal>
+#  include <fcntl.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
+#ifdef __linux__
+#  include <sys/prctl.h>
+#endif
 
 #include "ave/backend.hpp"
+#include "ave/encoder_args.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/stage.hpp"
 #include "ave/types.hpp"
@@ -283,6 +292,94 @@ std::int64_t countFrames(const std::string& inputPath) {
     return 0; // unknown; progress bar will still show indeterminate
 }
 
+#ifdef __unix__
+// One shell command with its standard output on a pipe, like popen("r"), but
+// with the process id known, so the command can be paused and ended. On
+// Linux the command is also killed when this process goes away: a command
+// that was paused when the app quit or crashed would otherwise stay stopped
+// for good, holding its output file.
+struct PipedCommand {
+    FILE* out = nullptr;
+    pid_t pid = -1;
+};
+
+bool startPipedCommand(const std::string& command, PipedCommand& child) {
+    int fds[2] = {-1, -1};
+#ifdef __linux__
+    if (::pipe2(fds, O_CLOEXEC) != 0) {
+        return false;
+    }
+#else
+    if (::pipe(fds) != 0) {
+        return false;
+    }
+#endif
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+#ifdef __linux__
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() != parent) {
+            ::_exit(127);  // the parent went away before the request took effect
+        }
+#else
+        (void)parent;
+#endif
+        if (fds[1] == STDOUT_FILENO) {
+            // The app was started with its standard output closed, so the
+            // pipe took that number: keep it open across the exec.
+            if (::fcntl(fds[1], F_SETFD, 0) < 0) {
+                ::_exit(126);
+            }
+        } else {
+            if (::dup2(fds[1], STDOUT_FILENO) < 0) {
+                ::_exit(126);
+            }
+            ::close(fds[1]);
+        }
+        if (fds[0] != STDOUT_FILENO) {
+            ::close(fds[0]);
+        }
+#if defined(__linux__) && defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
+        // Nothing else this process has open belongs in the command. A pipe
+        // to another encoder, left open here, would keep that encoder from
+        // seeing its input end until this command exits.
+        (void)::close_range(3, ~0U, 0);
+#endif
+        ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(fds[1]);
+    child.out = ::fdopen(fds[0], "r");
+    if (child.out == nullptr) {
+        ::close(fds[0]);
+        ::kill(pid, SIGKILL);
+        int status = 0;
+        (void)::waitpid(pid, &status, 0);
+        return false;
+    }
+    child.pid = pid;
+    return true;
+}
+
+// Closes the pipe and returns the command's wait status (as pclose does).
+int finishPipedCommand(PipedCommand& child) {
+    ::fclose(child.out);
+    child.out = nullptr;
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = ::waitpid(child.pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited < 0 ? -1 : status;
+}
+#endif
+
 // Run an ffmpeg command that includes "-progress -" (writes key=value
 // progress to stdout). stderr is captured to a temp file so full error
 // details are preserved and surfaced when the command fails.
@@ -292,7 +389,8 @@ bool runFfmpegWithProgress(
         std::int64_t totalFrames,
         const std::function<void(float, const std::string&)>& taskCb,
         std::string& error,
-        std::atomic<bool>* cancelFlag = nullptr) {
+        std::atomic<bool>* cancelFlag = nullptr,
+        std::atomic<bool>* pauseFlag = nullptr) {
     // Capture stderr to a temp file so we can report the actual error.
     std::string tempError;
     const auto errTmpPath = createSecureTempFilePath(tempBaseDirectory(), "ave_ffmpeg_", tempError);
@@ -301,24 +399,64 @@ bool runFfmpegWithProgress(
         return false;
     }
     const std::string errTmp = errTmpPath->string();
-    const std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
+    std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
     std::cout << "[cmd] " << stepName << ": " << cmd << std::endl;
 
+#ifdef __unix__
+    // With "exec" the shell becomes ffmpeg, so the child's process id is
+    // ffmpeg's and signals sent to it pause or end ffmpeg itself.
+    const bool childIsFfmpeg = cmd.rfind("ffmpeg ", 0) == 0;
+    if (childIsFfmpeg) {
+        fullCmd = "exec " + fullCmd;
+    }
+    PipedCommand child;
+    if (!startPipedCommand(fullCmd, child)) {
+        error = stepName + " could not be started.";
+        std::error_code rmEc;
+        std::filesystem::remove(errTmp, rmEc);
+        return false;
+    }
+    FILE* pipe = child.out;
+    const pid_t childPid = childIsFfmpeg ? child.pid : -1;
+#else
+    (void)pauseFlag;  // pausing needs the child's process id
     FILE* pipe = popen(fullCmd.c_str(), "r");
     if (!pipe) {
         error = stepName + " could not be started (popen failed).";
+        std::error_code rmEc;
+        std::filesystem::remove(errTmp, rmEc);
         return false;
     }
+#endif
     char buf[512];
     std::int64_t lastReportedFrame = -100;
     constexpr std::int64_t kReportInterval = 5;
     bool cancelled = false;
+    const auto cancelRequested = [cancelFlag]() {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
+    };
     while (fgets(buf, sizeof(buf), pipe)) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        std::string line = trim(std::string(buf));
+#ifdef __unix__
+        // Paused: stop ffmpeg itself until the pause ends or the job is
+        // cancelled. Not reading its progress would not hold it back.
+        if (childPid > 0 && pauseFlag != nullptr && pauseFlag->load(std::memory_order_relaxed)) {
+            ::kill(childPid, SIGSTOP);
+            while (pauseFlag->load(std::memory_order_relaxed) && !cancelRequested()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            ::kill(childPid, SIGCONT);
+        }
+#endif
+        if (cancelRequested()) {
             cancelled = true;
+#ifdef __unix__
+            if (childPid > 0) {
+                ::kill(childPid, SIGTERM);
+            }
+#endif
             break;
         }
-        std::string line = trim(std::string(buf));
         if (line.rfind("frame=", 0) == 0) {
             try {
                 const std::int64_t frame = std::stoll(line.substr(6));
@@ -335,7 +473,11 @@ bool runFfmpegWithProgress(
             if (taskCb) taskCb(1.0f, stepName + " \u2013 complete");
         }
     }
+#ifdef __unix__
+    const int ret = process_observer::normalizeShellExitCode(finishPipedCommand(child));
+#else
     const int ret = process_observer::normalizeShellExitCode(pclose(pipe));
+#endif
 
     if (cancelled) {
         error = stepName + " cancelled by user.";
@@ -687,6 +829,13 @@ void appendFiltersForStage(const EnhancementStage& stage, std::vector<std::strin
             const double fps = clampDouble(getDoubleParam(stage, "fps", 60.0), 1.0, 240.0);
             std::ostringstream os;
             os << "minterpolate=fps=" << formatDouble(fps) << ":mi_mode=mci:mc_mode=aobmc:me_mode=bilat";
+            // scene_detect=false blends across hard cuts too; otherwise the
+            // filter's own scene-change detection repeats the frame at a cut.
+            if (const auto it = stage.params.find("scene_detect");
+                it != stage.params.end() && std::holds_alternative<bool>(it->second) &&
+                !std::get<bool>(it->second)) {
+                os << ":scd=none";
+            }
             filters.push_back(os.str());
             break;
         }
@@ -825,7 +974,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
               << "-c:a aac -b:a 160k "
               << quoteArg(previewClip);
         if (!runFfmpegWithProgress(pvCmd.str(), "create-preview-clip",
-                                   totalInputFrames, nullptr, error))
+                                   totalInputFrames, nullptr, error,
+                                   job.cancelFlag, job.pauseFlag))
             return false;
         currentVideoPath = previewClip;
     }
@@ -854,6 +1004,9 @@ bool encodeWithAiProcessing(const VideoJob& job,
     for (std::size_t i = 0; i < orderedStages.size(); ++i)
         if (isAiProcessable(orderedStages[i], backend)) ++aiStageCount;
     int aiStagesDone = 0;
+    // Counts the AI stages a backend actually ran in this job (not the ones
+    // that fell back to an FFmpeg filter or were skipped).
+    int aiStagesProcessed = 0;
     bool finalOutputReady = false;
 
     auto canDirectEncodeFinalFromBackend = [&](std::size_t aiIdx) {
@@ -895,11 +1048,37 @@ bool encodeWithAiProcessing(const VideoJob& job,
                       << quoteArg(nextVideo);
 
             if (!runFfmpegWithProgress(filterCmd.str(), "apply-intermediate-filters",
-                                       totalInputFrames, nullptr, error))
+                                       totalInputFrames, nullptr, error,
+                                       job.cancelFlag, job.pauseFlag))
                 return false;
 
             currentVideoPath = nextVideo;
             pendingFilters.clear();
+        }
+
+        // A scaling restoration model that ran earlier in this job may already
+        // have delivered the requested size; running the upscaler again would
+        // enlarge the frames only to shrink them back. A source that had the
+        // target size to begin with is still processed: the user asked for
+        // the upscale model's pass over it.
+        if (stage.kind == StageKind::Upscale && aiStagesProcessed > 0) {
+            std::int64_t targetW = 0;
+            std::int64_t targetH = 0;
+            if (tryGetInt(stage.params, "width", targetW) && tryGetInt(stage.params, "height", targetH) &&
+                targetW > 0 && targetH > 0) {
+                std::string probeError;
+                const auto current = probeVideo(currentVideoPath, probeError);
+                const bool atTargetSize =
+                    current.has_value() && current->width == targetW && current->height == targetH;
+                const bool sourceAtTargetSize =
+                    probe->width == targetW && probe->height == targetH;
+                if (atTargetSize && !sourceAtTargetSize) {
+                    std::cout << "[ai-pipeline] upscale → skipped: an earlier stage already "
+                              << "delivered " << targetW << "x" << targetH << std::endl;
+                    ++aiStagesDone;
+                    continue;
+                }
+            }
         }
 
         // Run AI inference
@@ -949,6 +1128,7 @@ bool encodeWithAiProcessing(const VideoJob& job,
                           << (directOutputEncode ? " (direct final encode)" : "")
                           << std::endl;
                 aiHandled = true;
+                ++aiStagesProcessed;
                 if (directOutputEncode) {
                     finalOutputReady = true;
                 }
@@ -994,7 +1174,8 @@ bool encodeWithAiProcessing(const VideoJob& job,
                       << "-c:v libx264 -crf 0 -preset ultrafast -c:a copy "
                       << quoteArg(aiOutputVideo);
                 if (!runFfmpegWithProgress(fbCmd.str(), "fallback-filter",
-                                           totalInputFrames, nullptr, error))
+                                           totalInputFrames, nullptr, error,
+                                           job.cancelFlag, job.pauseFlag))
                     return false;
             } else {
                 aiOutputVideo = currentVideoPath;
@@ -1024,15 +1205,24 @@ bool encodeWithAiProcessing(const VideoJob& job,
 
     if (progressCb) progressCb(0, 85, "Encoding final video\u2026");
 
+    EncoderRequest encoderRequest;
+    encoderRequest.codec = job.encode.codec;
+    encoderRequest.crf = job.encode.crf;
+    encoderRequest.preset = job.encode.preset;
+    encoderRequest.profile = job.encode.profile;
+    encoderRequest.threads = job.encode.threads;
+    const EncoderArgs encoder = buildEncoderArgs(encoderRequest);
+
     std::ostringstream encCmd;
     encCmd << "ffmpeg -y -hide_banner -loglevel error -progress - "
+           << joinShellArgs(encoder.global)
            << "-i " << quoteArg(currentVideoPath) << ' ';
 
     if (currentVideoPath != job.inputPath) {
         encCmd << "-i " << quoteArg(job.inputPath) << ' ';
     }
 
-    const std::string postChain = joinFilters(postFilters);
+    const std::string postChain = appendPixelFilters(joinFilters(postFilters), encoder.pixelFilters);
     encCmd << "-vf " << quoteArg(postChain) << ' ';
 
     encCmd << "-r " << probe->fps << ' ';
@@ -1043,21 +1233,14 @@ bool encodeWithAiProcessing(const VideoJob& job,
         encCmd << "-map 0:v:0 -map 0:a? ";
     }
     
-    encCmd << "-c:v " << job.encode.codec << ' '
-           << "-crf " << job.encode.crf << ' '
-           << "-preset " << job.encode.preset << ' ';
-    if (!job.encode.profile.empty()) {
-        encCmd << "-profile:v " << job.encode.profile << ' ';
-    }
-    if (job.encode.threads > 0) {
-        encCmd << "-threads " << job.encode.threads << ' ';
-    }
-    encCmd << "-c:a copy -shortest "
+    encCmd << joinShellArgs(encoder.codec)
+           << "-c:a copy -shortest "
            << quoteArg(job.outputPath);
 
     return runFfmpegWithProgress(encCmd.str(), "encode-video",
                                   totalInputFrames,
-                                  encodeCb, error);
+                                  encodeCb, error,
+                                  job.cancelFlag, job.pauseFlag);
 }
 }  // namespace
 
@@ -1075,7 +1258,8 @@ bool FfmpegRunner::encode(const VideoJob& job,
                           IAcceleratorBackend* backend,
                           std::string& error) const {
     if (!validateFfmpegToken(job.encode.codec, "codec", false, error) ||
-        !validateFfmpegToken(job.encode.preset, "preset", false, error) ||
+        // Empty preset = the encoder's default (GPU encoders have no x264-style presets).
+        !validateFfmpegToken(job.encode.preset, "preset", true, error) ||
         !validateFfmpegToken(job.encode.profile, "profile", true, error)) {
         return false;
     }
@@ -1125,8 +1309,17 @@ bool FfmpegRunner::encode(const VideoJob& job,
         if (progressCb) progressCb(0, static_cast<int>(frac * 100.0f + 0.5f), msg);
     };
 
+    EncoderRequest encoderRequest;
+    encoderRequest.codec = job.encode.codec;
+    encoderRequest.crf = job.encode.crf;
+    encoderRequest.preset = job.encode.preset;
+    encoderRequest.profile = job.encode.profile;
+    encoderRequest.threads = job.encode.threads;
+    const EncoderArgs encoder = buildEncoderArgs(encoderRequest);
+
     std::ostringstream cmd;
     cmd << "ffmpeg -y -hide_banner -loglevel error -progress - "
+        << joinShellArgs(encoder.global)
         << "-i " << quoteArg(job.inputPath) << ' ';
 
     // Limit duration for preview mode
@@ -1134,26 +1327,19 @@ bool FfmpegRunner::encode(const VideoJob& job,
         cmd << "-t " << job.previewDurationSec << ' ';
     }
 
-    if (!filters.empty()) {
-        const std::string chain = joinFilters(filters);
+    const std::string chain =
+        appendPixelFilters(filters.empty() ? std::string() : joinFilters(filters), encoder.pixelFilters);
+    if (!chain.empty()) {
         cmd << "-vf " << quoteArg(chain) << ' ';
     }
 
     cmd << "-map 0:v:0 -map 0:a? ";
-    cmd << "-c:v " << job.encode.codec << ' ';
-    cmd << "-crf " << job.encode.crf << ' ';
-    cmd << "-preset " << job.encode.preset << ' ';
-    if (job.encode.threads > 0) {
-        cmd << "-threads " << job.encode.threads << ' ';
-    }
-    if (!job.encode.profile.empty()) {
-        cmd << "-profile:v " << job.encode.profile << ' ';
-    }
+    cmd << joinShellArgs(encoder.codec);
     cmd << "-c:a copy ";
     cmd << quoteArg(job.outputPath);
 
     return runFfmpegWithProgress(cmd.str(), "encode-video", totalFrames, taskCb, error,
-                                 job.cancelFlag);
+                                 job.cancelFlag, job.pauseFlag);
 }
 
 }  // namespace ave

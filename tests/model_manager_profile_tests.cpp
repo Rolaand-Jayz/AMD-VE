@@ -119,12 +119,46 @@ void testManifestValidationTracksSourceFingerprint() {
         check(ave::obs::validateArtifactManifest(manifestPath.string(), overwritten, mismatchReason),
             "overwritten manifest should validate against the latest contents");
 
+    // Another cache folder or compile thread count compiles the same program.
+    auto relocated = overwritten;
+    relocated.problemCachePath = "/elsewhere/problem_cache.json";
+    relocated.miopenUserDbPath = "/elsewhere/miopen_user_db";
+    relocated.miopenCustomCacheDir = "/elsewhere/miopen_cache";
+    relocated.miopenCompileParallelLevel = "16";
+    relocated.runtimeFingerprint = "runtime-other-threads";
+    check(ave::obs::validateArtifactManifest(manifestPath.string(), relocated, mismatchReason),
+          "cache locations and compile thread count should not invalidate an artifact");
+
     auto mismatched = fields;
     mismatched.sourceFingerprint = "changed";
     check(!ave::obs::validateArtifactManifest(manifestPath.string(), mismatched, mismatchReason),
           "source fingerprint mismatch should invalidate manifest");
     check(mismatchReason.find("source_fingerprint") != std::string::npos,
           "mismatch reason should mention source fingerprint");
+
+    // The manifest on disk was written with the output and activation fields
+    // left empty, which stands for the plain way of compiling: float output,
+    // activations as the model has them.
+    auto packed = overwritten;
+    packed.outputFormat = "rgb8";
+    check(!ave::obs::validateArtifactManifest(manifestPath.string(), packed, mismatchReason)
+              && mismatchReason.find("output_format") != std::string::npos,
+          "asking for the packed 8-bit output should invalidate a float artifact");
+    auto fused = overwritten;
+    fused.activations = "fused";
+    check(!ave::obs::validateArtifactManifest(manifestPath.string(), fused, mismatchReason)
+              && mismatchReason.find("activations") != std::string::npos,
+          "asking for fused activations should invalidate an artifact compiled without them");
+    auto oldWay = overwritten;
+    oldWay.outputFormat = "float";
+    oldWay.activations = "native";
+    check(ave::obs::validateArtifactManifest(manifestPath.string(), oldWay, mismatchReason),
+          "naming the defaults should match a manifest that leaves them out");
+    check(ave::obs::writeArtifactManifest(manifestPath.string(), fused, error)
+              && ave::obs::validateArtifactManifest(manifestPath.string(), fused, mismatchReason)
+              && !ave::obs::validateArtifactManifest(manifestPath.string(), overwritten,
+                                                     mismatchReason),
+          "a fused artifact should only match a request for fused activations");
 
     std::filesystem::remove_all(tempDir, ec);
 }

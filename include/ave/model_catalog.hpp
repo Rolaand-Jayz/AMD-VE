@@ -3,9 +3,11 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ave/backend.hpp"
+#include "ave/stage.hpp"
 #include "ave/types.hpp"
 
 namespace ave {
@@ -29,6 +31,22 @@ enum class ModelPrecision {
 enum class MiGraphXOnnxTransform {
     None,
     ResizeCubicToLinear,
+};
+
+// ─────────────────────────────────────────────────────────────────
+// ModelDial – a strength control built into a model
+// ─────────────────────────────────────────────────────────────────
+// The model reads the value (0..1) from a scalar input tensor on every
+// frame, so one compiled program covers the whole range. The value comes
+// from the stage parameter `param` in the scope of `scope` (see
+// modelDialParamKey), e.g. the Denoise stage's `strength`.
+struct ModelDial {
+    std::string inputName;     // model input tensor, e.g. "denoise_strength"
+    StageKind scope = StageKind::Denoise;  // what the dial controls
+    std::string param;         // stage parameter within that scope
+    std::string label;         // short name for a slider
+    std::string description;   // what moving the dial does
+    double defaultValue = 0.5; // used when the stage does not set the parameter
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -111,6 +129,10 @@ struct ModelEntry {
     // `stereo_3d.divergence`, `upscale.width`, or `literal:1`.
     std::unordered_map<std::string, std::string> controlInputBindings;
 
+    // Strength dials the model reads as scalar inputs. Empty for models
+    // whose strength cannot be changed at run time.
+    std::vector<ModelDial> dials;
+
     // Source file format
     ModelFormat sourceFormat = ModelFormat::Onnx;
 
@@ -187,7 +209,32 @@ bool modelSupportsCapability(const ModelEntry& entry, StageKind capability);
 bool modelCanFuseRequestedCapabilities(const ModelEntry& entry,
                                        const std::vector<StageKind>& requested);
 bool modelLooksAnimationFocused(const ModelEntry& entry);
+
+// Stage parameter key a dial's value is stored under, e.g.
+// "fused.denoise.strength". A stage of the dial's own kind may also set
+// the plain parameter (`strength`).
+std::string modelDialParamKey(const ModelDial& dial);
+
+// Writes every dial of `entry` into `stage` under modelDialParamKey, clamped
+// to 0..1: the value the stage already carries for it (scoped, or the plain
+// parameter), otherwise the dial's default. Returns the values by input name.
+std::vector<std::pair<std::string, double>> applyModelDials(const ModelEntry& entry,
+                                                           EnhancementStage& stage);
+
+// The dial of `entry` that controls `scope` through `param`, or nullptr.
+const ModelDial* modelDialFor(const ModelEntry& entry, StageKind scope, const std::string& param);
 bool modelSupportsBackend(const ModelEntry& entry, BackendType backend);
 const ModelEntry* preferredBackendModelForStage(StageKind stage, BackendType backend);
+
+// What "automatic" resolves to for a stage, best first. For upscaling,
+// `requiredScale` is the enlargement the job needs (target size / source
+// size; 0 = unknown): general-purpose models whose own scale is the smallest
+// one that covers it come first, so a 2x job does not run a 4x model and
+// then throw three quarters of the pixels away. The stage default
+// (preferredBackendModelForStage) is always the last candidate. Callers pick
+// the first candidate that is installed.
+std::vector<const ModelEntry*> automaticModelCandidates(StageKind stage,
+                                                        BackendType backend,
+                                                        double requiredScale = 0.0);
 
 }  // namespace ave

@@ -50,7 +50,7 @@ ctest --test-dir build --output-on-failure
 # CLI
 ./build/ave --input input.mp4 --output output.mp4 --backend auto --stage upscale:width=3840,height=2160
 
-# GUI
+# GUI (Studio; add --classic for the original pipeline editor)
 ./build/ave_gui
 
 # List available backends
@@ -100,6 +100,7 @@ ctest --test-dir build --output-on-failure
 │   ├── backend.hpp        # IAcceleratorBackend interface
 │   ├── backend_manager.hpp
 │   ├── cli.hpp
+│   ├── encoder_args.hpp   # ffmpeg encoder arguments (software, VAAPI, AMF)
 │   ├── error_taxonomy.hpp
 │   ├── ffmpeg_runner.hpp
 │   ├── filter_catalog.hpp
@@ -109,8 +110,12 @@ ctest --test-dir build --output-on-failure
 │   ├── model_catalog.hpp
 │   ├── model_manager.hpp
 │   ├── observability.hpp
+│   ├── onnx_fusable_activations.hpp
+│   ├── onnx_input_probe.hpp
+│   ├── onnx_rgb8_tail.hpp
 │   ├── planner.hpp        # PipelinePlanner class
 │   ├── scene_detector.hpp
+│   ├── source_prep.hpp    # trim / deinterlace / stabilise passes
 │   ├── stage.hpp          # EnhancementStage, ParameterValue
 │   ├── tensor_contract.hpp
 │   ├── types.hpp          # StageKind enum
@@ -129,11 +134,13 @@ ctest --test-dir build --output-on-failure
 │   │   ├── main_window.cpp/hpp
 │   │   ├── model_manager_dialog.cpp/hpp
 │   │   ├── settings_dialog.cpp/hpp
-│   │   └── toggle_switch.cpp/hpp
+│   │   ├── toggle_switch.cpp/hpp
+│   │   └── studio/        # Studio window (default GUI; `ave_gui --classic` opens main_window)
 │   ├── app_settings.cpp
 │   ├── backend.cpp
 │   ├── backend_manager.cpp
 │   ├── cli.cpp
+│   ├── encoder_args.cpp
 │   ├── error_taxonomy.cpp
 │   ├── ffmpeg_runner.cpp
 │   ├── filter_catalog.cpp
@@ -144,8 +151,13 @@ ctest --test-dir build --output-on-failure
 │   ├── model_catalog.cpp
 │   ├── model_manager.cpp
 │   ├── observability.cpp
+│   ├── onnx_fusable_activations.cpp
+│   ├── onnx_input_probe.cpp
+│   ├── onnx_rgb8_tail.cpp
+│   ├── onnx_wire.hpp      # protobuf wire helpers shared by the ONNX rewrites
 │   ├── planner.cpp
 │   ├── scene_detector.cpp
+│   ├── source_prep.cpp
 │   ├── stage.cpp
 │   ├── tensor_contract.cpp
 │   ├── types.cpp

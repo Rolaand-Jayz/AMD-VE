@@ -1,5 +1,11 @@
 #include "ave/rgb_video_loop.hpp"
 
+#include <thread>
+#include <optional>
+#include <mutex>
+#include <deque>
+#include <cstdlib>
+#include <condition_variable>
 #include <iostream>
 #include <string>
 
@@ -192,11 +198,130 @@ RgbVideoSourceLoopResult runVideoFrameSourceLoop(const RgbVideoLoopOptions& opti
     return result;
 }
 
+namespace {
+
+// Decodes source frames on its own thread, a couple of frames ahead of the
+// processor, so decoding overlaps the GPU work on the previous frame instead
+// of waiting in line with it. Frames come out in order; each packet owns its
+// pixels (or its own reference to the decoder's frame), so the one being
+// processed and the ones waiting never share storage.
+class DecodeAhead {
+  public:
+    DecodeAhead(frame_io::VideoFrameSource& source, const std::int64_t maxFrames)
+        : source_(source), maxFrames_(maxFrames), thread_([this]() { run(); }) {}
+
+    ~DecodeAhead() { stop(); }
+
+    DecodeAhead(const DecodeAhead&) = delete;
+    DecodeAhead& operator=(const DecodeAhead&) = delete;
+
+    // Blocks until the next frame is decoded. `packet` receives it and its
+    // previous storage goes back to the decoder thread for reuse.
+    frame_io::RgbVideoFrameReadStatus next(frame_io::VideoFramePacket& packet, std::string& error) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this]() { return !ready_.empty() || finished_; });
+        if (ready_.empty()) {
+            // The decoder thread ended without a final status (stop()).
+            return frame_io::RgbVideoFrameReadStatus::EndOfStream;
+        }
+        Item item = std::move(ready_.front());
+        ready_.pop_front();
+        if (item.status == frame_io::RgbVideoFrameReadStatus::FrameReady) {
+            std::swap(packet, item.packet);
+            spare_.push_back(std::move(item.packet));
+        } else {
+            error = std::move(item.error);
+        }
+        lock.unlock();
+        cv_.notify_all();
+        return item.status;
+    }
+
+    // Ends the decoder thread; a read already in progress is allowed to
+    // finish first. Safe to call more than once.
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopRequested_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+  private:
+    struct Item {
+        frame_io::RgbVideoFrameReadStatus status = frame_io::RgbVideoFrameReadStatus::EndOfStream;
+        frame_io::VideoFramePacket packet;
+        std::string error;
+    };
+
+    void run() {
+        std::int64_t produced = 0;
+        while (true) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() { return ready_.size() < kDepth || stopRequested_; });
+                if (stopRequested_ || (maxFrames_ > 0 && produced >= maxFrames_)) {
+                    break;
+                }
+                if (!spare_.empty()) {
+                    item.packet = std::move(spare_.back());
+                    spare_.pop_back();
+                }
+            }
+            item.status = source_.readFrame(item.packet, item.error);
+            const bool last = item.status != frame_io::RgbVideoFrameReadStatus::FrameReady;
+            ++produced;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ready_.push_back(std::move(item));
+            }
+            cv_.notify_all();
+            if (last) {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            finished_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    static constexpr std::size_t kDepth = 2;
+
+    frame_io::VideoFrameSource& source_;
+    const std::int64_t maxFrames_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Item> ready_;
+    std::vector<frame_io::VideoFramePacket> spare_;
+    bool stopRequested_ = false;
+    bool finished_ = false;
+    std::thread thread_;  // last: starts in the constructor, after the rest exists
+};
+
+// AVE_DECODE_AHEAD=0 decodes each frame on the processing thread, as before.
+bool decodeAheadEnabled() {
+    const char* env = std::getenv("AVE_DECODE_AHEAD");
+    if (env == nullptr) {
+        return true;
+    }
+    const std::string value(env);
+    return !(value == "0" || value == "off" || value == "false" || value == "no");
+}
+
+}  // namespace
+
 RgbVideoSourceLoopResult runVideoFrameEncodeLoop(const RgbVideoLoopOptions& options,
                                                  frame_io::IRgbVideoFrameSink& sink,
                                                  const VideoFrameEncodeProcessor& processor,
                                                  const FrameProgressCb& progressCb,
-                                                 std::string& error) {
+                                                 std::string& error,
+                                                 const VideoFrameEncodeFlush& flush) {
     RgbVideoSourceLoopResult result;
     if (!processor) {
         error = "Video frame encode loop requires a frame processor callback.";
@@ -216,8 +341,50 @@ RgbVideoSourceLoopResult runVideoFrameEncodeLoop(const RgbVideoLoopOptions& opti
 
     frame_io::VideoFramePacket inputFrame;
     std::vector<std::uint8_t> outputFrame;
+    bool haveOutputBuffer = false;
     bool cancelled = false;
-    int frameIdx = 0;
+    int frameIdx = 0;       // frames handed to the processor
+    int submittedIdx = 0;   // frames handed to the sink; behind frameIdx when the
+                            // processor works one frame behind
+
+    // Hands the picture in outputFrame to the sink as the next frame in order.
+    const auto submitOutput = [&](const RgbVideoSourceLoopIteration& iteration) {
+        const int completedFrame = submittedIdx + 1;
+        const auto effectiveTotal = effectiveTotalFrameCount(options, maxFrames);
+        maybeEmitLoopPreview(options, iteration, completedFrame);
+        const auto submitStart = std::chrono::steady_clock::now();
+        const bool submitted = sink.submitFrame(submittedIdx, std::move(outputFrame), error);
+        result.sinkWaitTime += std::chrono::steady_clock::now() - submitStart;
+        if (!submitted) {
+            return false;
+        }
+        haveOutputBuffer = false;
+        submittedIdx = completedFrame;
+        maybeEmitLoopProgress(options, iteration, progressCb, submittedIdx, effectiveTotal);
+        maybeLogFrameCount(options, submittedIdx);
+        return true;
+    };
+
+    const auto acquireOutput = [&]() {
+        const auto acquireStart = std::chrono::steady_clock::now();
+        const bool acquired = sink.acquireBuffer(outputFrame, error);
+        result.sinkWaitTime += std::chrono::steady_clock::now() - acquireStart;
+        haveOutputBuffer = acquired;
+        return acquired;
+    };
+
+    // Stopped (joined) before every decodeSource.close() below, so the
+    // decoder thread is never inside the source while it closes.
+    std::optional<DecodeAhead> decodeAhead;
+    if (decodeAheadEnabled()) {
+        decodeAhead.emplace(decodeSource, maxFrames);
+    }
+    const auto closeSource = [&]() {
+        if (decodeAhead.has_value()) {
+            decodeAhead->stop();
+        }
+        decodeSource.close();
+    };
 
     while (true) {
         if (maxFrames > 0 && static_cast<std::int64_t>(frameIdx) >= maxFrames) {
@@ -231,10 +398,13 @@ RgbVideoSourceLoopResult runVideoFrameEncodeLoop(const RgbVideoLoopOptions& opti
         }
 
         const auto readStart = std::chrono::steady_clock::now();
-        const auto readStatus = decodeSource.readFrame(inputFrame, error);
+        // With decode-ahead, read time is how long the frame kept us waiting.
+        const auto readStatus = decodeAhead.has_value()
+            ? decodeAhead->next(inputFrame, error)
+            : decodeSource.readFrame(inputFrame, error);
         result.readTime += std::chrono::steady_clock::now() - readStart;
         if (readStatus == frame_io::RgbVideoFrameReadStatus::Error) {
-            decodeSource.close();
+            closeSource();
             result.stageResult = StageResult::Error;
             return result;
         }
@@ -242,41 +412,63 @@ RgbVideoSourceLoopResult runVideoFrameEncodeLoop(const RgbVideoLoopOptions& opti
             break;
         }
 
-        if (!sink.acquireBuffer(outputFrame, error)) {
-            decodeSource.close();
+        if (!haveOutputBuffer && !acquireOutput()) {
+            closeSource();
             result.stageResult = StageResult::Error;
             return result;
         }
 
         RgbVideoSourceLoopIteration iteration;
         if (!processor(inputFrame, outputFrame, frameIdx, iteration, error)) {
-            decodeSource.close();
+            closeSource();
             result.stageResult = StageResult::Error;
             return result;
         }
+        ++frameIdx;
 
-        const int completedFrame = frameIdx + 1;
-        const auto effectiveTotal = effectiveTotalFrameCount(options, maxFrames);
-        maybeEmitLoopPreview(options, iteration, completedFrame);
-
-        if (!sink.submitFrame(frameIdx, std::move(outputFrame), error)) {
-            decodeSource.close();
+        // A processor working one frame behind has nothing to show for its
+        // first frame; the buffer stays ours for the next call.
+        if (iteration.outputReady && !submitOutput(iteration)) {
+            closeSource();
             result.stageResult = StageResult::Error;
             return result;
         }
-
-        frameIdx = completedFrame;
-        maybeEmitLoopProgress(options, iteration, progressCb, frameIdx, effectiveTotal);
-        maybeLogFrameCount(options, frameIdx);
     }
 
-    decodeSource.close();
+    closeSource();
 
     if (cancelled) {
-        error = "Processing cancelled by user at frame " + std::to_string(frameIdx);
+        error = "Processing cancelled by user at frame " + std::to_string(submittedIdx);
         result.stageResult = StageResult::Cancelled;
         return result;
     }
+
+    // The input has ended: collect the pictures the processor still holds.
+    while (flush && submittedIdx < frameIdx) {
+        if (!haveOutputBuffer && !acquireOutput()) {
+            result.stageResult = StageResult::Error;
+            return result;
+        }
+        RgbVideoSourceLoopIteration iteration;
+        if (!flush(outputFrame, iteration, error)) {
+            result.stageResult = StageResult::Error;
+            return result;
+        }
+        if (!iteration.outputReady) {
+            break;
+        }
+        if (!submitOutput(iteration)) {
+            result.stageResult = StageResult::Error;
+            return result;
+        }
+    }
+    if (submittedIdx < frameIdx) {
+        error = "The frame processor kept " + std::to_string(frameIdx - submittedIdx)
+              + " frame(s) back at the end of the stream.";
+        result.stageResult = StageResult::Error;
+        return result;
+    }
+
     if (frameIdx == 0) {
         error = !options.noFramesError.empty()
             ? options.noFramesError

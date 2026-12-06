@@ -48,6 +48,7 @@ enum class TensorDtype {
     Fp16,
     Bf16,
     Int8,
+    Uint8,        // packed 8-bit pixels (the rgb8 output tail)
     Fp8E4M3FNUZ,  // FP8 constrained to E4M3FNUZ; non-trivial conv semantics
     Unknown,
 };

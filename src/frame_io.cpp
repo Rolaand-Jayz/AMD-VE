@@ -3,6 +3,8 @@
 // ─────────────────────────────────────────────────────────────────
 #include "ave/frame_io.hpp"
 
+#include "ave/encoder_args.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1206,8 +1208,20 @@ bool AsyncRgbVideoPipeEncoder::open(const RgbVideoPipeEncoderOptions& options,
         impl_->writerError.clear();
     }
 
+    EncoderArgs encoder;
+    if (options.directOutputEncode) {
+        EncoderRequest request;
+        request.codec = options.outputCodec.empty() ? "libx264" : options.outputCodec;
+        request.crf = options.outputCrf;
+        request.preset = options.outputPreset.empty() ? "medium" : options.outputPreset;
+        request.profile = options.outputProfile;
+        request.threads = options.outputThreads;
+        encoder = buildEncoderArgs(request);
+    }
+
     std::ostringstream encodeCmd;
     encodeCmd << "ffmpeg -y -hide_banner -loglevel error "
+              << joinShellArgs(encoder.global)
               << "-f rawvideo -pix_fmt rgb24 "
               << "-s " << options.width << "x" << options.height << " "
               << "-r " << options.fps << " "
@@ -1215,18 +1229,10 @@ bool AsyncRgbVideoPipeEncoder::open(const RgbVideoPipeEncoderOptions& options,
               << "-i " << quoteArg(options.inputVideo) << " "
               << "-map 0:v:0 -map 1:a? ";
     if (options.directOutputEncode) {
-        const std::string codec = options.outputCodec.empty() ? "libx264" : options.outputCodec;
-        encodeCmd << "-vf " << quoteArg("format=yuv420p") << ' '
-                  << "-c:v " << codec << ' ';
-        if (!options.outputProfile.empty()) {
-            encodeCmd << "-profile:v " << options.outputProfile << ' ';
-        }
-        if (options.outputThreads > 0) {
-            encodeCmd << "-threads " << options.outputThreads << ' ';
-        }
-        const std::string preset = options.outputPreset.empty() ? "medium" : options.outputPreset;
-        encodeCmd << "-crf " << options.outputCrf << ' '
-                  << "-preset " << preset << ' '
+        const std::string pixelFilters =
+            encoder.pixelFilters.empty() ? std::string("format=yuv420p") : encoder.pixelFilters;
+        encodeCmd << "-vf " << quoteArg(pixelFilters) << ' '
+                  << joinShellArgs(encoder.codec)
                   << "-c:a copy -shortest ";
     } else {
         encodeCmd << "-c:v ffv1 -level 3 -slicecrc 1 -c:a copy ";

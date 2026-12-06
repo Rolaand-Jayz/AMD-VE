@@ -72,6 +72,24 @@ void testCountedFrameFallbackParsing() {
           "estimated frame count should use the counted-frame fallback");
 }
 
+void testCountedPacketFallbackParsing() {
+    const std::string output =
+        "width=4\n"
+        "height=2\n"
+        "avg_frame_rate=2/1\n"
+        "r_frame_rate=2/1\n"
+        "nb_frames=N/A\n"
+        "nb_read_packets=7\n"
+        "duration=N/A\n";
+
+    ave::VideoStreamProbe probe;
+    std::string error;
+    check(ave::parseVideoStreamProbeOutput(output, probe, error),
+          "counted packet fallback probe output should parse");
+    check(probe.frameCount.has_value() && *probe.frameCount == 7,
+          "probe should fall back to counted packets when the header has no frame count");
+}
+
 void testEffectiveFrameRateFallbacks() {
     ave::VideoStreamProbe probe;
     probe.avgFrameRate = "N/A";
@@ -99,6 +117,7 @@ int main() {
     testConstantFrameRateProbeParsing();
     testVariableFrameRateProbeParsing();
     testCountedFrameFallbackParsing();
+    testCountedPacketFallbackParsing();
     testEffectiveFrameRateFallbacks();
     testMalformedProbeOutputFailsCleanly();
     return 0;
