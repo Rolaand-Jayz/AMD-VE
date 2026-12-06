@@ -785,6 +785,7 @@ void StudioWindow::importFiles(const QStringList& paths) {
     }
     QString firstNew;
     QString firstExisting;  // path of the first file that was already listed
+    bool addedFromFolders = false;  // a folder's new files are already selected
     int skipped = 0;
     for (const QString& raw : paths) {
         QFileInfo fi(raw);
@@ -795,7 +796,9 @@ void StudioWindow::importFiles(const QStringList& paths) {
                     inner << entry.absoluteFilePath();
                 }
             }
+            const std::size_t before = clips_.size();
             importFiles(inner);
+            addedFromFolders = addedFromFolders || clips_.size() > before;
             continue;
         }
         if (!fi.isFile()) {
@@ -827,7 +830,7 @@ void StudioWindow::importFiles(const QStringList& paths) {
             }
         }
         saveSession();
-    } else if (!firstExisting.isEmpty()) {
+    } else if (!firstExisting.isEmpty() && !addedFromFolders) {
         // Nothing new, but the file asked for is in the list: show it.
         for (int i = 0; i < mediaList_->count(); ++i) {
             const Clip* c = clipById(mediaList_->item(i)->data(RoleClipId).toString());
@@ -1422,9 +1425,13 @@ void StudioWindow::openModelManager() {
 }
 
 void StudioWindow::openSettingsDialog() {
+    const ave::BackendType engineBefore = appSettings_.defaultBackend;
     SettingsDialog dlg(appSettings_, this);
     dlg.exec();
     runner_->releaseEngine();  // compile/precision options may have changed
+    if (appSettings_.defaultBackend == engineBefore) {
+        return;  // the engine list already shows what applies
+    }
     if (const int i = engineCombo_->findData(static_cast<int>(appSettings_.defaultBackend)); i >= 0) {
         // An engine that is grayed out as not available here is not selected.
         const auto* model = qobject_cast<QStandardItemModel*>(engineCombo_->model());
@@ -1689,6 +1696,7 @@ void StudioWindow::exportClip(const QString& clipId, const QString& explicitOutp
     e.clipId = clip->id;
     e.name = QFileInfo(clip->path).fileName();
     e.outputPath = explicitOutput.isEmpty() ? defaultOutputPath(*clip) : explicitOutput;
+    e.settings = clip->settings;
     QString error;
     if (!buildTask(*clip, false, clip->trimIn, clip->trimOut, e.outputPath, e.task, error)) {
         QMessageBox::warning(this, tr("Export"), error);
@@ -2303,6 +2311,14 @@ void StudioWindow::probeEngines() {
     // Renders wait until it is done (a few seconds after start): the probe
     // and a render's engine start-up both set up the GPU runtime.
     engineProbeRunning_ = true;
+    // The probe starts external tools; if one of them hangs, renders start
+    // without its answer instead of staying queued.
+    QTimer::singleShot(20000, this, [this]() {
+        if (!engineProbeRunning_) return;
+        engineProbeRunning_ = false;
+        log(tr("Checking the engines is taking long; renders start without waiting for it."));
+        scheduleNext();
+    });
     QPointer<StudioWindow> self(this);
     std::thread([self]() {
         ave::BackendManager manager;
@@ -2340,13 +2356,34 @@ void StudioWindow::probeEngines() {
             if (currentUnavailable) {
                 self->log(tr("The %1 engine is not available on this system; using Auto.")
                               .arg(self->engineCombo_->currentText()));
+                const ave::BackendType unavailable = self->currentEngine();
                 // Not saved as the preference: the engine may be back later.
                 const QSignalBlocker block(self->engineCombo_);
                 self->engineCombo_->setCurrentIndex(0);
                 self->refreshEngineHints();
+                // Renders queued in the meantime asked for that engine.
+                self->retargetQueuedToAuto(unavailable);
             }
         }, Qt::QueuedConnection);
     }).detach();
+}
+
+void StudioWindow::retargetQueuedToAuto(ave::BackendType from) {
+    const auto retarget = [this, from](RenderTask& task, const ClipSettings& s,
+                                       const QString& clipId) {
+        if (task.job.requestedBackend != from) return;
+        task.job.requestedBackend = ave::BackendType::Auto;
+        // Which stages are built depends on the engine (see buildStages).
+        if (const Clip* clip = clipById(clipId)) {
+            task.job.requestedStages = buildStages(s, clip->info, false);
+        }
+    };
+    for (auto& p : previews_) {
+        if (p.status == ItemStatus::Queued) retarget(p.task, p.settings, p.clipId);
+    }
+    for (auto& e : exports_) {
+        if (e.status == ItemStatus::Queued) retarget(e.task, e.settings, e.clipId);
+    }
 }
 
 void StudioWindow::removeStaleWorkDirs() {

@@ -330,11 +330,27 @@ bool startPipedCommand(const std::string& command, PipedCommand& child) {
 #else
         (void)parent;
 #endif
-        if (::dup2(fds[1], STDOUT_FILENO) < 0) {
-            ::_exit(126);
+        if (fds[1] == STDOUT_FILENO) {
+            // The app was started with its standard output closed, so the
+            // pipe took that number: keep it open across the exec.
+            if (::fcntl(fds[1], F_SETFD, 0) < 0) {
+                ::_exit(126);
+            }
+        } else {
+            if (::dup2(fds[1], STDOUT_FILENO) < 0) {
+                ::_exit(126);
+            }
+            ::close(fds[1]);
         }
-        ::close(fds[0]);
-        ::close(fds[1]);
+        if (fds[0] != STDOUT_FILENO) {
+            ::close(fds[0]);
+        }
+#if defined(__linux__) && defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
+        // Nothing else this process has open belongs in the command. A pipe
+        // to another encoder, left open here, would keep that encoder from
+        // seeing its input end until this command exits.
+        (void)::close_range(3, ~0U, 0);
+#endif
         ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
         ::_exit(127);
     }
@@ -407,6 +423,8 @@ bool runFfmpegWithProgress(
     FILE* pipe = popen(fullCmd.c_str(), "r");
     if (!pipe) {
         error = stepName + " could not be started (popen failed).";
+        std::error_code rmEc;
+        std::filesystem::remove(errTmp, rmEc);
         return false;
     }
 #endif

@@ -5,6 +5,11 @@
 #include <csignal>
 #include <thread>
 
+#ifdef __linux__
+#  include <sys/prctl.h>
+#  include <unistd.h>
+#endif
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -239,6 +244,17 @@ void TaskRunner::runFfmpeg(const std::vector<std::string>& argv, Phase phase,
             ::kill(static_cast<pid_t>(proc->processId()), SIGSTOP);
         }
     });
+#ifdef __linux__
+    // The pass ends with this app. One that was paused when the app crashed
+    // or was killed would otherwise stay stopped for good, holding its files.
+    const pid_t parent = ::getpid();
+    proc->setChildProcessModifier([parent]() {
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (::getppid() != parent) {
+            ::_exit(127);  // the app went away before the request took effect
+        }
+    });
+#endif
     proc->start(QString::fromStdString(argv.front()), toArgs(argv));
 }
 

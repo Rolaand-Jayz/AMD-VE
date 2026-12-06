@@ -110,6 +110,7 @@ class StudioWindow final : public QMainWindow {
         QString message;
         QString error;
         double elapsedSec = 0.0;
+        ClipSettings settings;  // as they were when the export was queued
         RenderTask task;
     };
 
@@ -236,6 +237,8 @@ class StudioWindow final : public QMainWindow {
     bool closing_ = false;        // the window is going away: start nothing new
     bool closeWaiting_ = false;  // closeEvent is inside one of its waits
     bool engineProbeRunning_ = false;  // renders wait for it: both set up the GPU runtime
+    // Queued renders that asked for `from` are changed to the automatic choice.
+    void retargetQueuedToAuto(ave::BackendType from);
     bool scriptEngineSelected() const;
     bool sessionLoaded_ = false;  // the saved session has been read in
     QStringList pendingImports_;  // files handed over before that

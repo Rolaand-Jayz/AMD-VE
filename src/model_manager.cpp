@@ -2222,7 +2222,14 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
 
     std::string lastOutputLine;
     std::string capturedOutput;
+    // The kept output is the end of what the driver printed (the cause of a
+    // failure is there). What decides how a failure is handled is looked for
+    // in every line as it arrives, so none of it depends on what is kept.
+    constexpr std::size_t kKeptOutputBytes = 16384;
     bool sawPassingCondition = false;  // disk full or GPU memory taken: not the model's fault
+    bool sawSimplifyAlgebraCrash = false;
+    bool sawOutOfMemory = false;
+    std::string firstErrorLine;
     std::mutex outputMtx;
     int rawRc = -1;
     int exitCode = -1;
@@ -2241,6 +2248,9 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             lastOutputLine.clear();
             capturedOutput.clear();
             sawPassingCondition = false;
+            sawSimplifyAlgebraCrash = false;
+            sawOutOfMemory = false;
+            firstErrorLine.clear();
         }
 
         std::thread compileThread([&]() {
@@ -2253,16 +2263,32 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
                     }
                     std::lock_guard<std::mutex> lk(outputMtx);
                     lastOutputLine = line;
-                    // Looked for in every line: the kept output is capped and
-                    // these messages come at the very end.
                     if (line.find("No space left on device") != std::string::npos ||
                         line.find("Gpu allocation failed") != std::string::npos ||
                         line.find("hipErrorOutOfMemory") != std::string::npos) {
                         sawPassingCondition = true;
                     }
-                    if (capturedOutput.size() < 16384) {
-                        capturedOutput.append(line);
-                        capturedOutput.push_back('\n');
+                    if (line.find("simplify_algebra pass produces invalid program") !=
+                        std::string::npos) {
+                        sawSimplifyAlgebraCrash = true;
+                    }
+                    if (line.find("bad_alloc") != std::string::npos ||
+                        line.find("Cannot allocate memory") != std::string::npos ||
+                        line.find("Resource temporarily unavailable") != std::string::npos) {
+                        sawOutOfMemory = true;
+                    }
+                    if (firstErrorLine.empty()) {
+                        if (const auto pos = line.find("Error "); pos != std::string::npos) {
+                            firstErrorLine = line.substr(pos);
+                        }
+                    }
+                    capturedOutput.append(line);
+                    capturedOutput.push_back('\n');
+                    if (capturedOutput.size() > 2 * kKeptOutputBytes) {
+                        // Drop the oldest lines, back to a line start.
+                        const auto cut = capturedOutput.find(
+                            '\n', capturedOutput.size() - kKeptOutputBytes);
+                        capturedOutput.erase(0, cut == std::string::npos ? 0 : cut + 1);
                     }
                 });
             compileExit.store(rc);
@@ -2295,17 +2321,11 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         }
         compileThread.join();
 
+        // runObservedCommand returns a shell-style exit code, not a wait
+        // status: 0 to 255, where 128 + N means the command died of signal N.
         rawRc = compileExit.load();
         exitCode = rawRc;
-        signalNum = 0;
-#if defined(__unix__) || defined(__APPLE__)
-        if (WIFEXITED(rawRc)) {
-            exitCode = WEXITSTATUS(rawRc);
-        } else if (WIFSIGNALED(rawRc)) {
-            signalNum = WTERMSIG(rawRc);
-            exitCode = 128 + signalNum;
-        }
-#endif
+        signalNum = (rawRc > 128 && rawRc <= 128 + 64) ? rawRc - 128 : 0;
 
         const bool alreadyDisabled =
             std::getenv("MIGRAPHX_DISABLE_PASSES") != nullptr ||
@@ -2314,8 +2334,7 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         bool simplifyAlgebraCrash = false;
         {
             std::lock_guard<std::mutex> lk(outputMtx);
-            simplifyAlgebraCrash = capturedOutput.find(
-                "simplify_algebra pass produces invalid program") != std::string::npos;
+            simplifyAlgebraCrash = sawSimplifyAlgebraCrash;
         }
         if (exitCode != 0 && simplifyAlgebraCrash && !alreadyDisabled && !passWorkaroundApplied) {
             passWorkaroundApplied = true;
@@ -2351,14 +2370,12 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             msg << "migraphx-driver exited with code " << exitCode << '.';
         }
         std::string driverOutput;
+        bool outOfMemory = false;
         {
             std::lock_guard<std::mutex> lk(outputMtx);
             driverOutput = capturedOutput.empty() ? lastOutputLine : capturedOutput;
+            outOfMemory = sawOutOfMemory;
         }
-        const bool outOfMemory =
-            driverOutput.find("bad_alloc") != std::string::npos ||
-            driverOutput.find("Cannot allocate memory") != std::string::npos ||
-            driverOutput.find("Resource temporarily unavailable") != std::string::npos;
         if (memoryLimited && outOfMemory) {
             msg << "\nThe compiler ran out of memory under its " << memoryLimitMb
                 << " MB limit: this model at this frame size needs more memory than is safe"
@@ -2386,9 +2403,8 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             std::string reason = "migraphx-driver exit " + std::to_string(exitCode);
             {
                 std::lock_guard<std::mutex> lk(outputMtx);
-                const auto pos = capturedOutput.find("Error ");
-                if (pos != std::string::npos) {
-                    reason += ": " + capturedOutput.substr(pos, capturedOutput.find('\n', pos) - pos);
+                if (!firstErrorLine.empty()) {
+                    reason += ": " + firstErrorLine;
                 }
             }
             recordFailedCompile(mxrPath, manifestFields, failedKey, reason);
