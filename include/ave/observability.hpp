@@ -129,6 +129,8 @@ struct ArtifactManifestFields {
     std::string onnxMtimeStr;     // std::to_string(mtime as epoch seconds)
     std::string sourceFingerprint;  // stable size+content fingerprint of the source ONNX
     std::string offloadCopy;      // "0" or "1"
+    std::string outputFormat;     // "float" (the model's own output) or "rgb8" (packed 8-bit tail)
+    std::string activations;      // "native" (as the model has them) or "fused" (rewritten to fold into convolutions)
     std::string precision;        // "fp32" or "fp16"
     std::string compileProfile;   // compile/runtime tuning profile label
     std::string disableMlir;      // MIGRAPHX_DISABLE_MLIR env var value or "0"

@@ -156,6 +156,12 @@ std::optional<int> preferredAmdDeviceIndexFromSettings() {
 
 CompileOptions compileOptionsFromEnv() {
     CompileOptions opts;
+#ifdef AVE_HAVE_HIP
+    // With HIP the app moves tensors to and from the card itself: inputs are
+    // uploaded into card memory and results fetched while the next frame
+    // computes. AVE_MIGRAPHX_OFFLOAD_COPY=1 hands the copies back to MiGraphX.
+    opts.offloadCopy = false;
+#endif
     if (const char* rawOffloadCopy = std::getenv("AVE_MIGRAPHX_OFFLOAD_COPY");
         rawOffloadCopy != nullptr) {
         std::string value(rawOffloadCopy);
@@ -167,7 +173,8 @@ CompileOptions compileOptionsFromEnv() {
             opts.offloadCopy = true;
         } else {
             std::cerr << "[migraphx] WARNING: unsupported AVE_MIGRAPHX_OFFLOAD_COPY='"
-                      << rawOffloadCopy << "'; using default offload_copy=1." << std::endl;
+                      << rawOffloadCopy << "'; using default offload_copy="
+                      << (opts.offloadCopy ? 1 : 0) << '.' << std::endl;
         }
     }
     if (const char* rawPrecision = std::getenv("AVE_MIGRAPHX_PRECISION"); rawPrecision != nullptr) {
@@ -1866,6 +1873,32 @@ void blitNchwFp16TileRegionToRgb24(const std::uint16_t* tensor,
     });
 }
 
+// Copies a region of a packed 8-bit [H,W,3] tile (the rgb8 output tail)
+// into the RGB24 frame: the pixels are finished, so this is a row copy.
+void blitNhwcRgb8TileRegionToRgb24(const std::uint8_t* tensor,
+                                   int tileWidth,
+                                   int srcX,
+                                   int srcY,
+                                   int copyWidth,
+                                   int copyHeight,
+                                   std::vector<std::uint8_t>& dst,
+                                   int dstWidth,
+                                   int dstX,
+                                   int dstY) {
+    const std::size_t rowBytes = static_cast<std::size_t>(copyWidth) * 3u;
+    parallelForRows(copyHeight, copyWidth, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            const std::size_t srcOffset =
+                (static_cast<std::size_t>(srcY + y) * static_cast<std::size_t>(tileWidth)
+                 + static_cast<std::size_t>(srcX)) * 3u;
+            const std::size_t dstOffset =
+                (static_cast<std::size_t>(dstY + y) * static_cast<std::size_t>(dstWidth)
+                 + static_cast<std::size_t>(dstX)) * 3u;
+            std::memcpy(dst.data() + dstOffset, tensor + srcOffset, rowBytes);
+        }
+    });
+}
+
 float sampleFp32PlaneBilinear(const float* plane,
                               int width,
                               int height,
@@ -2443,18 +2476,28 @@ bool buildAuxInputBuffer(const EnhancementStage& stage,
     }
 }
 
+bool isRestorationStage(StageKind kind) {
+    return kind == StageKind::RestoreCompression || kind == StageKind::RemoveArtifacts ||
+           kind == StageKind::Denoise || kind == StageKind::Deblur || kind == StageKind::Dehalo;
+}
+
+// Restoration models are often 2x/4x upscalers. Deblur returns to the source
+// size by default; the other restoration stages keep the model's scale unless
+// the caller asks for the source size explicitly (the GUI does, so a 4x
+// restoration model does not hand 4K frames to the stages after it).
 bool stagePreservesNativeResolution(const EnhancementStage& stage) {
-    if (stage.kind != StageKind::Deblur) {
+    if (!isRestorationStage(stage.kind)) {
         return false;
     }
     if (getStageBoolParam(stage, "allow_scale_output", false) ||
         getStageBoolParam(stage, "keep_model_scale", false)) {
         return false;
     }
+    const bool defaultPreserve = stage.kind == StageKind::Deblur;
     return getStageBoolParam(
         stage,
         "preserve_source_resolution",
-        getStageBoolParam(stage, "native_resolution", true));
+        getStageBoolParam(stage, "native_resolution", defaultPreserve));
 }
 
 int roundStereoDepthResolutionUp(int resolution) {
@@ -3238,21 +3281,23 @@ StereoRgbImage resizeRgbImageBilinear(const StereoRgbImage& source,
         return source;
     }
     StereoRgbImage resized = makeRgbImage(newWidth, newHeight);
-    for (int y = 0; y < newHeight; ++y) {
-        const double srcY =
-            (static_cast<double>(y) + 0.5) * static_cast<double>(source.height) / static_cast<double>(newHeight) - 0.5;
-        for (int x = 0; x < newWidth; ++x) {
-            const double srcX =
-                (static_cast<double>(x) + 0.5) * static_cast<double>(source.width) / static_cast<double>(newWidth) - 0.5;
-            const auto sample = sampleRgbBilinear(source.pixels.data(), source.width, source.height, srcX, srcY);
-            const std::size_t dstIdx =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(newWidth)
-                 + static_cast<std::size_t>(x)) * 3u;
-            resized.pixels[dstIdx + 0u] = static_cast<std::uint8_t>(std::clamp(sample[0], 0.0, 255.0) + 0.5);
-            resized.pixels[dstIdx + 1u] = static_cast<std::uint8_t>(std::clamp(sample[1], 0.0, 255.0) + 0.5);
-            resized.pixels[dstIdx + 2u] = static_cast<std::uint8_t>(std::clamp(sample[2], 0.0, 255.0) + 0.5);
+    parallelForRows(newHeight, newWidth, [&](int beginRow, int endRow) {
+        for (int y = beginRow; y < endRow; ++y) {
+            const double srcY =
+                (static_cast<double>(y) + 0.5) * static_cast<double>(source.height) / static_cast<double>(newHeight) - 0.5;
+            for (int x = 0; x < newWidth; ++x) {
+                const double srcX =
+                    (static_cast<double>(x) + 0.5) * static_cast<double>(source.width) / static_cast<double>(newWidth) - 0.5;
+                const auto sample = sampleRgbBilinear(source.pixels.data(), source.width, source.height, srcX, srcY);
+                const std::size_t dstIdx =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(newWidth)
+                     + static_cast<std::size_t>(x)) * 3u;
+                resized.pixels[dstIdx + 0u] = static_cast<std::uint8_t>(std::clamp(sample[0], 0.0, 255.0) + 0.5);
+                resized.pixels[dstIdx + 1u] = static_cast<std::uint8_t>(std::clamp(sample[1], 0.0, 255.0) + 0.5);
+                resized.pixels[dstIdx + 2u] = static_cast<std::uint8_t>(std::clamp(sample[2], 0.0, 255.0) + 0.5);
+            }
         }
-    }
+    });
     return resized;
 }
 
@@ -3685,6 +3730,7 @@ TensorDtype mapMiGraphXType(migraphx_shape_datatype_t t) {
         case migraphx_shape_half_type:        return TensorDtype::Fp16;
         case migraphx_shape_bf16_type:        return TensorDtype::Bf16;
         case migraphx_shape_int8_type:        return TensorDtype::Int8;
+        case migraphx_shape_uint8_type:       return TensorDtype::Uint8;
         case migraphx_shape_fp8e4m3fnuz_type: return TensorDtype::Fp8E4M3FNUZ;
         default:                              return TensorDtype::Unknown;
     }
@@ -3696,6 +3742,7 @@ std::size_t tensorDtypeSizeBytes(const TensorDtype dtype) {
         case TensorDtype::Fp16:
         case TensorDtype::Bf16: return sizeof(std::uint16_t);
         case TensorDtype::Int8:
+        case TensorDtype::Uint8:
         case TensorDtype::Fp8E4M3FNUZ: return sizeof(std::uint8_t);
         case TensorDtype::Unknown: return 0u;
     }
@@ -3777,6 +3824,17 @@ bool hipCopyAuto(void* dst,
         return false;
     }
     return true;
+}
+
+// AVE_MIGRAPHX_OVERLAP_FRAMES=0 processes one frame at a time even when the
+// overlapped mode would apply.
+bool overlappedInferenceEnabled() {
+    const char* raw = std::getenv("AVE_MIGRAPHX_OVERLAP_FRAMES");
+    if (raw == nullptr || *raw == '\0') {
+        return true;
+    }
+    const std::string value(raw);
+    return !(value == "0" || value == "false" || value == "off" || value == "no");
 }
 
 bool hipMappedHostStagingEnabled() {
@@ -3972,8 +4030,16 @@ std::string CompileOptions::format() const {
 #ifdef AVE_HAVE_MIGRAPHX
 
 struct ModelProgram {
+    // Result sets are kept by output slot. Slot 0 belongs to the immediate
+    // path (runInference waits for the card and copies the result back).
+    // Slots 1 and 2 alternate between overlapped frames, whose results stay
+    // on the card until they are fetched, so the next frame can compute into
+    // the other slot meanwhile.
+    static constexpr std::size_t kOutputSlots = 3u;
+    static constexpr std::size_t kImmediateSlot = 0u;
+
     migraphx::program          prog;
-    std::optional<migraphx::arguments> lastResults;
+    std::array<std::optional<migraphx::arguments>, kOutputSlots> slotResults;
     std::vector<migraphx::shape> inputShapes;
     std::vector<TensorContract> inputContracts;
     std::vector<TensorContract> outputContracts;
@@ -3991,15 +4057,29 @@ struct ModelProgram {
         std::size_t capacityBytes = 0u;
     };
     DeviceBuffer inputDeviceBuffer;
+    // Card-side copies of frames staged with stageInferenceInput, one per
+    // output slot, so an overlapped frame's input outlives the next upload.
+    std::array<DeviceBuffer, kOutputSlots> stagedInputDeviceBuffers;
+    // "#output" parameters, offload_copy=0, one set per output slot.
+    std::array<std::vector<DeviceBuffer>, kOutputSlots> outputDeviceBuffers;
     std::vector<DeviceBuffer> auxInputDeviceBuffers;
-    HipMappedHostBuffer outputMappedHostBuffer;
-    std::vector<std::uint8_t> outputHostBuffer;
+    // Host staging for results copied back: [0] immediate path, [1] overlapped frames.
+    std::array<HipMappedHostBuffer, 2> outputMappedHostBuffers;
+    std::array<std::vector<std::uint8_t>, 2> outputHostBuffers;
     bool mappedOutputFallbackLogged = false;
 #endif
 
     ~ModelProgram() {
 #ifdef AVE_HAVE_HIP
         releaseHipBuffer(inputDeviceBuffer.ptr, inputDeviceBuffer.capacityBytes);
+        for (auto& buffer : stagedInputDeviceBuffers) {
+            releaseHipBuffer(buffer.ptr, buffer.capacityBytes);
+        }
+        for (auto& slotBuffers : outputDeviceBuffers) {
+            for (auto& buffer : slotBuffers) {
+                releaseHipBuffer(buffer.ptr, buffer.capacityBytes);
+            }
+        }
         for (auto& buffer : auxInputDeviceBuffers) {
             releaseHipBuffer(buffer.ptr, buffer.capacityBytes);
         }
@@ -4263,7 +4343,14 @@ struct MiGraphXBackend::Impl {
                       bool               finishAfterEval = true,
                       const EnhancementStage* stageContext = nullptr,
                       bool applyRuntimeEnvOverrides = true,
-                      bool inputIsDeviceAccessible = false) {
+                      bool inputIsDeviceAccessible = false,
+                      std::size_t outputSlot = ModelProgram::kImmediateSlot,
+                      bool deferOutput = false) {
+        if (outputSlot >= ModelProgram::kOutputSlots || (deferOutput && opts.offloadCopy)) {
+            error = InferenceError::runtimeFailure(
+                "Overlapped inference needs offload_copy=0 and a valid output slot.").format();
+            return false;
+        }
         std::shared_ptr<ModelProgram> mp;
         {
             std::lock_guard<std::mutex> lk(mtx);
@@ -4441,11 +4528,43 @@ struct MiGraphXBackend::Impl {
                 auxInputBuffers.push_back(std::move(buffer));
             }
 
+#ifdef AVE_HAVE_HIP
+            if (!opts.offloadCopy) {
+                // Without offload copy the program writes each result into a
+                // device buffer the caller supplies as a "#output" parameter.
+                const auto parameterShapes = mp->prog.get_parameter_shapes();
+                std::size_t outputIndex = 0;
+                for (const char* parameterName : parameterShapes.names()) {
+                    if (!isInternalOutputParameterName(parameterName)) {
+                        continue;
+                    }
+                    const migraphx::shape outputParamShape = parameterShapes[parameterName];
+                    auto& slotBuffers = mp->outputDeviceBuffers[outputSlot];
+                    if (slotBuffers.size() <= outputIndex) {
+                        slotBuffers.resize(outputIndex + 1u);
+                    }
+                    auto& deviceBuffer = slotBuffers[outputIndex++];
+                    std::string outputBufferError;
+                    if (!ensureHipBufferCapacity(deviceBuffer.ptr,
+                                                 deviceBuffer.capacityBytes,
+                                                 outputParamShape.bytes(),
+                                                 std::string("model output '") + parameterName + "'",
+                                                 outputBufferError)) {
+                        error = InferenceError::runtimeFailure(outputBufferError).format();
+                        return false;
+                    }
+                    pp.add(parameterName, migraphx::argument(outputParamShape, deviceBuffer.ptr));
+                }
+            }
+#endif
+
             // ── Eval ─────────────────────────────────────────────
             AVE_ROCTX_RANGE("migraphx:eval");
+            // With offload_copy=0 eval only queues the work on the card; the
+            // result is not there until the context has finished.
             const auto results = mp->prog.eval(pp);
             AVE_ROCTX_RANGE_END();
-            if (finishAfterEval) {
+            if (finishAfterEval && !deferOutput) {
                 mp->prog.experimental_get_context().finish();
             }
 
@@ -4472,67 +4591,16 @@ struct MiGraphXBackend::Impl {
                 }
             }
 
-            // ── Retrieve output ──────────────────────────────────
-            // With offload_copy=1, MiGraphX returns CPU-accessible output.
-            // With offload_copy=0, download once into a reusable host buffer
-            // so existing postprocess/encode callers remain unchanged.
-            outputElements = outShape.elements();
-            outputDtype = mapMiGraphXType(outShape.type());
-            mp->lastResults = std::move(results);
-            const void* rawOutputData = (*mp->lastResults)[0].data();
-            if (rawOutputData == nullptr) {
-                error = InferenceError::runtimeFailure(
-                    "MiGraphX returned a null output pointer for '" + modelId + "'.").format();
-                return false;
+            mp->slotResults[outputSlot] = std::move(results);
+            if (deferOutput) {
+                // The caller fetches this slot once the card has finished.
+                outputData = nullptr;
+                outputElements = outShape.elements();
+                outputDtype = mapMiGraphXType(outShape.type());
+                return true;
             }
-#ifdef AVE_HAVE_HIP
-            if (!opts.offloadCopy) {
-                const std::size_t outputBytes =
-                    outputElements * tensorDtypeSizeBytes(outputDtype);
-                if (outputBytes == 0u) {
-                    error = InferenceError::runtimeFailure(
-                        "Unsupported output dtype size for '" + modelId + "': "
-                        + toString(outputDtype) + '.').format();
-                    return false;
-                }
-                void* hostOutputPtr = nullptr;
-                if (hipMappedHostStagingEnabled()) {
-                    std::string mappedBufferError;
-                    if (ensureHipMappedHostBufferCapacity(mp->outputMappedHostBuffer,
-                                                          outputBytes,
-                                                          "model output staging",
-                                                          mappedBufferError)) {
-                        hostOutputPtr = mp->outputMappedHostBuffer.hostPtr;
-                    } else {
-                        if (!mp->mappedOutputFallbackLogged) {
-                            std::cerr << "[migraphx] WARNING: " << mappedBufferError
-                                      << "\n  Falling back to pageable host output staging."
-                                      << std::endl;
-                            mp->mappedOutputFallbackLogged = true;
-                        }
-                        mp->outputMappedHostBuffer.release();
-                    }
-                }
-                if (hostOutputPtr == nullptr) {
-                    mp->outputHostBuffer.resize(outputBytes);
-                    hostOutputPtr = mp->outputHostBuffer.data();
-                }
-                std::string copyError;
-                if (!hipCopyAuto(hostOutputPtr,
-                                 rawOutputData,
-                                 outputBytes,
-                                 "model output download",
-                                 copyError)) {
-                    error = InferenceError::runtimeFailure(copyError).format();
-                    return false;
-                }
-                outputData = hostOutputPtr;
-            } else {
-                outputData = rawOutputData;
-            }
-#else
-            outputData = rawOutputData;
-#endif
+            return readSlotOutput(*mp, modelId, outputSlot, 0u,
+                                  outputData, outputElements, outputDtype, error);
 
         } catch (const std::exception& ex) {
             error = InferenceError::runtimeFailure(
@@ -4540,6 +4608,189 @@ struct MiGraphXBackend::Impl {
                 "model='" + modelId + "'").format();
             return false;
         }
+    }
+
+    // ── Overlapped inference (offload_copy=0) ─────────────────────
+    // A frame started with runInference(..., outputSlot, deferOutput=true)
+    // is still computing when that call returns. For frame N the order is:
+    //   runInference(N, deferred) … waitForInference() …
+    //   runInference(N+1, deferred) … fetchInferenceOutput(N)
+    // so the copy back of frame N, and whatever the caller does with it,
+    // happens while the card computes frame N+1.
+
+    // Copies a frame's input tensor from host memory into card memory owned
+    // by `slot` and returns the card-side pointer to pass to runInference
+    // (with inputIsDeviceAccessible=true). Feeding the model straight from
+    // mapped host memory instead makes its first layer read across the bus,
+    // which costs several times what this copy does. Does not wait for work
+    // already queued, so it can run while the previous frame computes.
+    bool stageInferenceInput(const std::string& modelId,
+                             const std::size_t  slot,
+                             const void*        hostData,
+                             const std::size_t  bytes,
+                             const void*&       deviceData,
+                             std::string&       error) {
+#ifdef AVE_HAVE_HIP
+        std::shared_ptr<ModelProgram> mp = findProgram(modelId, error);
+        if (mp == nullptr) {
+            return false;
+        }
+        if (slot >= ModelProgram::kOutputSlots || opts.offloadCopy) {
+            error = InferenceError::runtimeFailure(
+                "Staging an input on the card needs offload_copy=0 and a valid slot.").format();
+            return false;
+        }
+        std::lock_guard<std::mutex> evalLock(mp->evalMutex);
+        auto& buffer = mp->stagedInputDeviceBuffers[slot];
+        std::string deviceError;
+        if (!ensureHipBufferCapacity(buffer.ptr, buffer.capacityBytes, bytes,
+                                     "staged input tensor", deviceError) ||
+            !hipCopyAuto(buffer.ptr, hostData, bytes, "staged input tensor upload", deviceError)) {
+            error = InferenceError::runtimeFailure(deviceError).format();
+            return false;
+        }
+        deviceData = buffer.ptr;
+        return true;
+#else
+        (void)modelId; (void)slot; (void)hostData; (void)bytes; (void)deviceData;
+        error = InferenceError::runtimeFailure(
+            "Staging an input on the card needs HIP support.").format();
+        return false;
+#endif
+    }
+
+    // Blocks until everything queued on the model's context has finished.
+    bool waitForInference(const std::string& modelId, std::string& error) {
+        std::shared_ptr<ModelProgram> mp = findProgram(modelId, error);
+        if (mp == nullptr) {
+            return false;
+        }
+        std::lock_guard<std::mutex> evalLock(mp->evalMutex);
+        try {
+            mp->prog.experimental_get_context().finish();
+        } catch (const std::exception& ex) {
+            error = InferenceError::runtimeFailure(
+                std::string("MiGraphX finish: ") + ex.what(),
+                "model='" + modelId + "'").format();
+            return false;
+        }
+        return true;
+    }
+
+    // Copies the first result of a finished output slot to host memory.
+    bool fetchInferenceOutput(const std::string& modelId,
+                              const std::size_t  outputSlot,
+                              const void*&       outputData,
+                              std::size_t&       outputElements,
+                              TensorDtype&       outputDtype,
+                              std::string&       error) {
+        std::shared_ptr<ModelProgram> mp = findProgram(modelId, error);
+        if (mp == nullptr) {
+            return false;
+        }
+        std::lock_guard<std::mutex> evalLock(mp->evalMutex);
+        try {
+            return readSlotOutput(*mp, modelId, outputSlot, 1u,
+                                  outputData, outputElements, outputDtype, error);
+        } catch (const std::exception& ex) {
+            error = InferenceError::runtimeFailure(
+                std::string("MiGraphX output: ") + ex.what(),
+                "model='" + modelId + "'").format();
+            return false;
+        }
+    }
+
+    std::shared_ptr<ModelProgram> findProgram(const std::string& modelId, std::string& error) {
+        std::lock_guard<std::mutex> lk(mtx);
+        const auto it = programs.find(modelId);
+        if (it == programs.end() || it->second == nullptr) {
+            error = InferenceError::runtimeFailure("Model not loaded: " + modelId).format();
+            return nullptr;
+        }
+        return it->second;
+    }
+
+    // Makes the first result of `outputSlot` readable on the host.
+    // With offload_copy=1, MiGraphX already returned CPU-accessible output.
+    // With offload_copy=0, it is downloaded into reusable host staging
+    // (`hostStaging` picks which: 0 immediate path, 1 overlapped frames), so
+    // postprocess/encode callers work on plain host memory either way.
+    bool readSlotOutput(ModelProgram&      program,
+                        const std::string& modelId,
+                        const std::size_t  outputSlot,
+                        const std::size_t  hostStaging,
+                        const void*&       outputData,
+                        std::size_t&       outputElements,
+                        TensorDtype&       outputDtype,
+                        std::string&       error) {
+        ModelProgram* mp = &program;
+        if (outputSlot >= ModelProgram::kOutputSlots || !mp->slotResults[outputSlot].has_value()
+            || mp->slotResults[outputSlot]->size() == 0u) {
+            error = InferenceError::runtimeFailure(
+                "No result is waiting in output slot " + std::to_string(outputSlot)
+                + " of '" + modelId + "'.").format();
+            return false;
+        }
+        const auto result = (*mp->slotResults[outputSlot])[0];
+        const auto outShape = result.get_shape();
+        outputElements = outShape.elements();
+        outputDtype = mapMiGraphXType(outShape.type());
+        const void* rawOutputData = result.data();
+        if (rawOutputData == nullptr) {
+            error = InferenceError::runtimeFailure(
+                "MiGraphX returned a null output pointer for '" + modelId + "'.").format();
+            return false;
+        }
+#ifdef AVE_HAVE_HIP
+        if (!opts.offloadCopy) {
+            const std::size_t outputBytes =
+                outputElements * tensorDtypeSizeBytes(outputDtype);
+            if (outputBytes == 0u) {
+                error = InferenceError::runtimeFailure(
+                    "Unsupported output dtype size for '" + modelId + "': "
+                    + toString(outputDtype) + '.').format();
+                return false;
+            }
+            auto& mappedHostBuffer = mp->outputMappedHostBuffers[hostStaging];
+            void* hostOutputPtr = nullptr;
+            if (hipMappedHostStagingEnabled()) {
+                std::string mappedBufferError;
+                if (ensureHipMappedHostBufferCapacity(mappedHostBuffer,
+                                                      outputBytes,
+                                                      "model output staging",
+                                                      mappedBufferError)) {
+                    hostOutputPtr = mappedHostBuffer.hostPtr;
+                } else {
+                    if (!mp->mappedOutputFallbackLogged) {
+                        std::cerr << "[migraphx] WARNING: " << mappedBufferError
+                                  << "\n  Falling back to pageable host output staging."
+                                  << std::endl;
+                        mp->mappedOutputFallbackLogged = true;
+                    }
+                    mappedHostBuffer.release();
+                }
+            }
+            if (hostOutputPtr == nullptr) {
+                mp->outputHostBuffers[hostStaging].resize(outputBytes);
+                hostOutputPtr = mp->outputHostBuffers[hostStaging].data();
+            }
+            std::string copyError;
+            if (!hipCopyAuto(hostOutputPtr,
+                             rawOutputData,
+                             outputBytes,
+                             "model output download",
+                             copyError)) {
+                error = InferenceError::runtimeFailure(copyError).format();
+                return false;
+            }
+            outputData = hostOutputPtr;
+        } else {
+            outputData = rawOutputData;
+        }
+#else
+        (void)hostStaging;
+        outputData = rawOutputData;
+#endif
         return true;
     }
 };
@@ -4686,9 +4937,8 @@ bool MiGraphXBackend::initialize(std::string& error) {
     obs::logMiGraphXEnvironment();
     impl_->interopBridge.logConfig();
     if (!impl_->opts.offloadCopy) {
-        std::cout << "[migraphx] experimental device tensor path enabled "
-                     "(offload_copy=0). Host callers still use explicit HIP staging "
-                     "until Vulkan/HIP interop is wired into the frame loop."
+        std::cout << "[migraphx] device tensor path (offload_copy=0): the app copies "
+                     "tensors to and from the card through pinned host staging."
                   << std::endl;
     }
 
@@ -5043,8 +5293,15 @@ StageResult MiGraphXBackend::processVideoFile(
         return deferToFfmpeg("Model input dtype " + toString(inputContract.dtype)
                            + " is not supported by the current host staging path.");
     }
-    if (outputContract.dtype != TensorDtype::Fp32 &&
-        outputContract.dtype != TensorDtype::Fp16) {
+    // Artifacts compiled with the packed 8-bit tail return finished
+    // [N,H,W,3] RGB bytes; everything else returns floats to convert here.
+    const bool packedRgbOutput = outputContract.dtype == TensorDtype::Uint8;
+    if (packedRgbOutput) {
+        if (stereo3dStage || outputContract.layout != TensorLayout::NHWC || modelOutC != 3) {
+            return deferToFfmpeg("Model returns 8-bit output that is not packed [N,H,W,3] RGB.");
+        }
+    } else if (outputContract.dtype != TensorDtype::Fp32 &&
+               outputContract.dtype != TensorDtype::Fp16) {
         return deferToFfmpeg("Model output dtype " + toString(outputContract.dtype)
                            + " is not supported by the current host staging path.");
     }
@@ -5097,6 +5354,16 @@ StageResult MiGraphXBackend::processVideoFile(
     if (!stereo3dStage && stage.kind == StageKind::Upscale) {
         const int requestedWidth = getStageIntParam(stage, "width", 0);
         const int requestedHeight = getStageIntParam(stage, "height", 0);
+        if (requestedWidth > 0 && requestedHeight > 0) {
+            finalOutputSize = ImageSize{requestedWidth, requestedHeight};
+        }
+    }
+    // A scaling restoration model can deliver the final output size itself,
+    // so a following Upscale stage has nothing left to do (it is skipped
+    // when its input already has the requested size).
+    if (!stereo3dStage && isRestorationStage(stage.kind) && (scaleX != 1 || scaleY != 1)) {
+        const int requestedWidth = getStageIntParam(stage, "output_width", 0);
+        const int requestedHeight = getStageIntParam(stage, "output_height", 0);
         if (requestedWidth > 0 && requestedHeight > 0) {
             finalOutputSize = ImageSize{requestedWidth, requestedHeight};
         }
@@ -5276,9 +5543,8 @@ StageResult MiGraphXBackend::processVideoFile(
                                              "batched tile input staging",
                                              mappedBufferError)) {
             useMappedHostInputStaging = true;
-            std::cout << "[migraphx] using HIP mapped host staging for input tiles "
-                         "(device alias path, explicit upload bypassed)."
-                      << std::endl;
+            std::cout << "[migraphx] building input tensors in pinned host memory "
+                         "and uploading them to the card." << std::endl;
         } else if (mappedBytes > 0u) {
             std::cerr << "[migraphx] WARNING: " << mappedBufferError
                       << "\n  Falling back to pageable host staging plus explicit HIP upload."
@@ -5296,6 +5562,34 @@ StageResult MiGraphXBackend::processVideoFile(
     if (resizeFinalOutput) {
         assembledRgbOut.resize(assembledFrameBytes);
     }
+
+    // Overlapped frames: start frame N+1 on the card, then copy frame N back
+    // and finish it on the CPU while N+1 computes. Needs the device tensor
+    // path with mapped input staging and one eval per frame; the 2D-to-3D
+    // stage is left out because its last step needs the frame's own input.
+    // Each frame then owns one of two slots (its input and its result on the
+    // card), so nothing the card is still using gets overwritten.
+    bool overlappedFrames = false;
+#ifdef AVE_HAVE_HIP
+    if (overlappedInferenceEnabled() && !impl_->opts.offloadCopy && useMappedHostInputStaging &&
+        !stereo3dStage && compiledBatch == 1 && tileDispatches.size() == 1u) {
+        overlappedFrames = true;
+        std::cout << "[migraphx] overlapped frames: each result is copied back and "
+                     "finished while the next frame computes." << std::endl;
+    }
+#endif
+    // Frame whose result is still on the card (overlapped frames only).
+    int overlappedPendingFrame = -1;
+    // Where an overlapped frame's inference time goes: copying its input to
+    // the card, waiting for the card, queueing the frame, copying the
+    // finished one back.
+    std::chrono::nanoseconds overlapUploadTime{0};
+    std::chrono::nanoseconds overlapWaitTime{0};
+    std::chrono::nanoseconds overlapStartTime{0};
+    std::chrono::nanoseconds overlapFetchTime{0};
+    const auto overlappedSlot = [](const int frame) {
+        return static_cast<std::size_t>(1 + (frame & 1));
+    };
 
     if (loadedProgram != nullptr && !loadedProgram->warmupComplete) {
         std::cout << "[migraphx] warming compiled program for '" << modelId
@@ -5421,6 +5715,125 @@ StageResult MiGraphXBackend::processVideoFile(
     bool loggedHardwareSourceFrame = false;
     const auto loopStart = Clock::now();
 
+    // Turns one batch of model output into pixels of the assembled frame.
+    const auto postprocessBatch = [&](const void* outputTensorData,
+                                      const std::size_t outputTensorElements,
+                                      const TensorDtype outputTensorDtype,
+                                      const std::size_t batchStart,
+                                      const std::size_t activeTiles,
+                                      const int frameIdx,
+                                      std::vector<std::uint8_t>* assembledOutput,
+                                      std::string& loopError) -> bool {
+        const auto postprocessStart = Clock::now();
+        if (outputTensorData == nullptr || outputTensorElements != expectedBatchOutputElements) {
+            std::ostringstream os;
+            os << "Output tensor pointer/size mismatch at frame " << frameIdx
+               << " batch starting at work item " << batchStart
+               << ": ptr=" << outputTensorData
+               << " elems=" << outputTensorElements
+               << " expected=" << expectedBatchOutputElements;
+            loopError = os.str();
+            return false;
+        }
+
+        for (std::size_t slot = 0; slot < activeTiles; ++slot) {
+            const TileDispatch& dispatch = tileDispatches[batchStart + slot];
+            if (outputTensorDtype == TensorDtype::Fp16) {
+                const auto* tileOutput =
+                    static_cast<const std::uint16_t*>(outputTensorData)
+                    + slot * expectedTileOutputElements;
+                if (stereo3dStage) {
+                    const int copyWidth =
+                        dispatch.srcXWindow.end - dispatch.srcXWindow.begin;
+                    const int copyHeight =
+                        dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
+                    const int dstX = dispatch.srcXWindow.begin;
+                    const int dstY = dispatch.srcYWindow.begin;
+                    // The model saw the whole frame: map full-frame
+                    // pixels onto the depth output.
+                    blitNchwFp16TileRegionChannel0ResampledToPlane(
+                        tileOutput, modelOutW, modelOutH,
+                        inW, inH,
+                        dispatch.srcXWindow.offset,
+                        dispatch.srcYWindow.offset,
+                        copyWidth, copyHeight,
+                        stereoDepthFrame, outW, dstX, dstY);
+                } else {
+                    const int copyWidth =
+                        (dispatch.srcXWindow.end - dispatch.srcXWindow.begin) * scaleX;
+                    const int copyHeight =
+                        (dispatch.srcYWindow.end - dispatch.srcYWindow.begin) * scaleY;
+                    const int srcX = dispatch.srcXWindow.offset * scaleX;
+                    const int srcY = dispatch.srcYWindow.offset * scaleY;
+                    const int dstX = dispatch.srcXWindow.begin * scaleX;
+                    const int dstY = dispatch.srcYWindow.begin * scaleY;
+                    blitNchwFp16TileRegionToRgb24(
+                        tileOutput, modelOutC, modelOutW, modelOutH,
+                        srcX, srcY,
+                        copyWidth, copyHeight,
+                        *assembledOutput, outW, dstX, dstY);
+                }
+            } else if (outputTensorDtype == TensorDtype::Fp32) {
+                const auto* tileOutput =
+                    static_cast<const float*>(outputTensorData)
+                    + slot * expectedTileOutputElements;
+                if (stereo3dStage) {
+                    const int copyWidth =
+                        dispatch.srcXWindow.end - dispatch.srcXWindow.begin;
+                    const int copyHeight =
+                        dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
+                    const int dstX = dispatch.srcXWindow.begin;
+                    const int dstY = dispatch.srcYWindow.begin;
+                    // The model saw the whole frame: map full-frame
+                    // pixels onto the depth output.
+                    blitNchwFp32TileRegionChannel0ResampledToPlane(
+                        tileOutput, modelOutW, modelOutH,
+                        inW, inH,
+                        dispatch.srcXWindow.offset,
+                        dispatch.srcYWindow.offset,
+                        copyWidth, copyHeight,
+                        stereoDepthFrame, outW, dstX, dstY);
+                } else {
+                    const int copyWidth =
+                        (dispatch.srcXWindow.end - dispatch.srcXWindow.begin) * scaleX;
+                    const int copyHeight =
+                        (dispatch.srcYWindow.end - dispatch.srcYWindow.begin) * scaleY;
+                    const int srcX = dispatch.srcXWindow.offset * scaleX;
+                    const int srcY = dispatch.srcYWindow.offset * scaleY;
+                    const int dstX = dispatch.srcXWindow.begin * scaleX;
+                    const int dstY = dispatch.srcYWindow.begin * scaleY;
+                    blitNchwFp32TileRegionToRgb24(
+                        tileOutput, modelOutC, modelOutW, modelOutH,
+                        srcX, srcY,
+                        copyWidth, copyHeight,
+                        *assembledOutput, outW, dstX, dstY);
+                }
+            } else if (outputTensorDtype == TensorDtype::Uint8 && packedRgbOutput) {
+                const auto* tileOutput =
+                    static_cast<const std::uint8_t*>(outputTensorData)
+                    + slot * expectedTileOutputElements;
+                blitNhwcRgb8TileRegionToRgb24(
+                    tileOutput, modelOutW,
+                    dispatch.srcXWindow.offset * scaleX,
+                    dispatch.srcYWindow.offset * scaleY,
+                    (dispatch.srcXWindow.end - dispatch.srcXWindow.begin) * scaleX,
+                    (dispatch.srcYWindow.end - dispatch.srcYWindow.begin) * scaleY,
+                    *assembledOutput, outW,
+                    dispatch.srcXWindow.begin * scaleX,
+                    dispatch.srcYWindow.begin * scaleY);
+            } else {
+                std::ostringstream os;
+                os << "Unsupported output tensor dtype at frame " << frameIdx
+                   << " batch starting at work item " << batchStart << ": "
+                   << toString(outputTensorDtype);
+                loopError = os.str();
+                return false;
+            }
+        }
+        postprocessTime += Clock::now() - postprocessStart;
+        return true;
+    };
+
     const auto loopResult = runVideoFrameEncodeLoop(
         loopOptions,
         encodeSink,
@@ -5460,7 +5873,6 @@ StageResult MiGraphXBackend::processVideoFile(
             if (rgbOut.size() != outFrameBytes) {
                 rgbOut.resize(outFrameBytes);
             }
-
             std::vector<std::uint8_t>* assembledOutput = &rgbOut;
             if (resizeFinalOutput) {
                 if (assembledRgbOut.size() != assembledFrameBytes) {
@@ -5592,11 +6004,66 @@ StageResult MiGraphXBackend::processVideoFile(
                 const void* outputTensorData = nullptr;
                 std::size_t outputTensorElements = 0;
                 TensorDtype outputTensorDtype = TensorDtype::Unknown;
-                if (!impl_->runInference(modelId, inputTensorData, inputTensorElements,
-                                         inputContract.dtype, outputTensorData,
-                                         outputTensorElements, outputTensorDtype, loopError,
-                                         true, &stage, false,
-                                         useMappedHostInputStaging)) {
+                // Slot 0 is the one-frame-at-a-time path; overlapped frames alternate.
+                const std::size_t frameSlot = overlappedFrames
+                    ? overlappedSlot(frameIdx) : std::size_t{0};
+                if (useMappedHostInputStaging) {
+                    // The tensor was built in pinned host memory: copy it into
+                    // card memory rather than have the model read it across
+                    // the bus. Overlapped, this runs while the previous frame
+                    // is still computing.
+                    if (!impl_->stageInferenceInput(
+                            modelId, frameSlot, mappedInputTensor.hostPtr,
+                            inputTensorElements * tensorDtypeSizeBytes(inputContract.dtype),
+                            inputTensorData, loopError)) {
+                        std::cerr << "[migraphx] Frame " << frameIdx
+                                  << " input upload FAILED: " << loopError << std::endl;
+                        return false;
+                    }
+                }
+                if (overlappedFrames) {
+                    // Wait for the frame before this one, start this one, then
+                    // bring the finished one back while this one computes.
+                    const int finishedFrame = overlappedPendingFrame;
+                    const auto waitStart = Clock::now();
+                    overlapUploadTime += waitStart - inferenceStart;
+                    const bool waited =
+                        finishedFrame < 0 || impl_->waitForInference(modelId, loopError);
+                    const auto startStart = Clock::now();
+                    overlapWaitTime += startStart - waitStart;
+                    if (!waited ||
+                        !impl_->runInference(modelId, inputTensorData, inputTensorElements,
+                                             inputContract.dtype, outputTensorData,
+                                             outputTensorElements, outputTensorDtype, loopError,
+                                             false, &stage, false,
+                                             useMappedHostInputStaging,
+                                             frameSlot, true)) {
+                        std::cerr << "[migraphx] Frame " << frameIdx
+                                  << " inference FAILED: " << loopError << std::endl;
+                        return false;
+                    }
+                    const auto fetchStart = Clock::now();
+                    overlapStartTime += fetchStart - startStart;
+                    overlappedPendingFrame = frameIdx;
+                    if (finishedFrame < 0) {
+                        // The first frame: nothing has finished yet.
+                        inferenceTime += Clock::now() - inferenceStart;
+                        iteration.outputReady = false;
+                        return true;
+                    }
+                    if (!impl_->fetchInferenceOutput(modelId, overlappedSlot(finishedFrame),
+                                                     outputTensorData, outputTensorElements,
+                                                     outputTensorDtype, loopError)) {
+                        std::cerr << "[migraphx] Frame " << finishedFrame
+                                  << " result copy FAILED: " << loopError << std::endl;
+                        return false;
+                    }
+                    overlapFetchTime += Clock::now() - fetchStart;
+                } else if (!impl_->runInference(modelId, inputTensorData, inputTensorElements,
+                                                inputContract.dtype, outputTensorData,
+                                                outputTensorElements, outputTensorDtype, loopError,
+                                                true, &stage, false,
+                                                useMappedHostInputStaging)) {
                     std::cerr << "[migraphx] Frame " << frameIdx
                               << " batch starting at work item " << batchStart
                               << " inference FAILED: " << loopError << std::endl;
@@ -5604,100 +6071,12 @@ StageResult MiGraphXBackend::processVideoFile(
                 }
                 inferenceTime += Clock::now() - inferenceStart;
 
-                const auto postprocessStart = Clock::now();
-                if (outputTensorData == nullptr || outputTensorElements != expectedBatchOutputElements) {
-                    std::ostringstream os;
-                    os << "Output tensor pointer/size mismatch at frame " << frameIdx
-                       << " batch starting at work item " << batchStart
-                       << ": ptr=" << outputTensorData
-                       << " elems=" << outputTensorElements
-                       << " expected=" << expectedBatchOutputElements;
-                    loopError = os.str();
+                if (!postprocessBatch(outputTensorData, outputTensorElements, outputTensorDtype,
+                                      batchStart, activeTiles,
+                                      overlappedFrames ? frameIdx - 1 : frameIdx,
+                                      assembledOutput, loopError)) {
                     return false;
                 }
-
-                for (std::size_t slot = 0; slot < activeTiles; ++slot) {
-                    const TileDispatch& dispatch = tileDispatches[batchStart + slot];
-                    if (outputTensorDtype == TensorDtype::Fp16) {
-                        const auto* tileOutput =
-                            static_cast<const std::uint16_t*>(outputTensorData)
-                            + slot * expectedTileOutputElements;
-                        if (stereo3dStage) {
-                            const int copyWidth =
-                                dispatch.srcXWindow.end - dispatch.srcXWindow.begin;
-                            const int copyHeight =
-                                dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
-                            const int dstX = dispatch.srcXWindow.begin;
-                            const int dstY = dispatch.srcYWindow.begin;
-                            // The model saw the whole frame: map full-frame
-                            // pixels onto the depth output.
-                            blitNchwFp16TileRegionChannel0ResampledToPlane(
-                                tileOutput, modelOutW, modelOutH,
-                                inW, inH,
-                                dispatch.srcXWindow.offset,
-                                dispatch.srcYWindow.offset,
-                                copyWidth, copyHeight,
-                                stereoDepthFrame, outW, dstX, dstY);
-                        } else {
-                            const int copyWidth =
-                                (dispatch.srcXWindow.end - dispatch.srcXWindow.begin) * scaleX;
-                            const int copyHeight =
-                                (dispatch.srcYWindow.end - dispatch.srcYWindow.begin) * scaleY;
-                            const int srcX = dispatch.srcXWindow.offset * scaleX;
-                            const int srcY = dispatch.srcYWindow.offset * scaleY;
-                            const int dstX = dispatch.srcXWindow.begin * scaleX;
-                            const int dstY = dispatch.srcYWindow.begin * scaleY;
-                            blitNchwFp16TileRegionToRgb24(
-                                tileOutput, modelOutC, modelOutW, modelOutH,
-                                srcX, srcY,
-                                copyWidth, copyHeight,
-                                *assembledOutput, outW, dstX, dstY);
-                        }
-                    } else if (outputTensorDtype == TensorDtype::Fp32) {
-                        const auto* tileOutput =
-                            static_cast<const float*>(outputTensorData)
-                            + slot * expectedTileOutputElements;
-                        if (stereo3dStage) {
-                            const int copyWidth =
-                                dispatch.srcXWindow.end - dispatch.srcXWindow.begin;
-                            const int copyHeight =
-                                dispatch.srcYWindow.end - dispatch.srcYWindow.begin;
-                            const int dstX = dispatch.srcXWindow.begin;
-                            const int dstY = dispatch.srcYWindow.begin;
-                            // The model saw the whole frame: map full-frame
-                            // pixels onto the depth output.
-                            blitNchwFp32TileRegionChannel0ResampledToPlane(
-                                tileOutput, modelOutW, modelOutH,
-                                inW, inH,
-                                dispatch.srcXWindow.offset,
-                                dispatch.srcYWindow.offset,
-                                copyWidth, copyHeight,
-                                stereoDepthFrame, outW, dstX, dstY);
-                        } else {
-                            const int copyWidth =
-                                (dispatch.srcXWindow.end - dispatch.srcXWindow.begin) * scaleX;
-                            const int copyHeight =
-                                (dispatch.srcYWindow.end - dispatch.srcYWindow.begin) * scaleY;
-                            const int srcX = dispatch.srcXWindow.offset * scaleX;
-                            const int srcY = dispatch.srcYWindow.offset * scaleY;
-                            const int dstX = dispatch.srcXWindow.begin * scaleX;
-                            const int dstY = dispatch.srcYWindow.begin * scaleY;
-                            blitNchwFp32TileRegionToRgb24(
-                                tileOutput, modelOutC, modelOutW, modelOutH,
-                                srcX, srcY,
-                                copyWidth, copyHeight,
-                                *assembledOutput, outW, dstX, dstY);
-                        }
-                    } else {
-                        std::ostringstream os;
-                        os << "Unsupported output tensor dtype at frame " << frameIdx
-                           << " batch starting at work item " << batchStart << ": "
-                           << toString(outputTensorDtype);
-                        loopError = os.str();
-                        return false;
-                    }
-                }
-                postprocessTime += Clock::now() - postprocessStart;
             }
 
             if (stereo3dStage) {
@@ -5734,7 +6113,8 @@ StageResult MiGraphXBackend::processVideoFile(
                 return false;
             }
 
-            const int nextFrameIdx = frameIdx + 1;
+            // Overlapped frames hand back the picture of the frame before.
+            const int nextFrameIdx = overlappedFrames ? frameIdx : frameIdx + 1;
             iteration.previewRgb = rgbOut.data();
             iteration.previewWidth = finalOutW;
             iteration.previewHeight = finalOutH;
@@ -5744,7 +6124,66 @@ StageResult MiGraphXBackend::processVideoFile(
             return true;
         },
         progressCb,
-        error);
+        error,
+        [&](std::vector<std::uint8_t>& rgbOut,
+            RgbVideoSourceLoopIteration& iteration,
+            std::string& loopError) {
+            // End of the input: the last overlapped frame is still on the card.
+            if (!overlappedFrames || overlappedPendingFrame < 0) {
+                iteration.outputReady = false;
+                return true;
+            }
+            const int finishedFrame = overlappedPendingFrame;
+            overlappedPendingFrame = -1;
+            const auto inferenceStart = Clock::now();
+            const void* outputTensorData = nullptr;
+            std::size_t outputTensorElements = 0;
+            TensorDtype outputTensorDtype = TensorDtype::Unknown;
+            if (!impl_->waitForInference(modelId, loopError) ||
+                !impl_->fetchInferenceOutput(modelId, overlappedSlot(finishedFrame),
+                                             outputTensorData, outputTensorElements,
+                                             outputTensorDtype, loopError)) {
+                std::cerr << "[migraphx] Frame " << finishedFrame
+                          << " result copy FAILED: " << loopError << std::endl;
+                return false;
+            }
+            inferenceTime += Clock::now() - inferenceStart;
+
+            if (rgbOut.size() != outFrameBytes) {
+                rgbOut.resize(outFrameBytes);
+            }
+            std::vector<std::uint8_t>* assembledOutput = &rgbOut;
+            if (resizeFinalOutput) {
+                if (assembledRgbOut.size() != assembledFrameBytes) {
+                    assembledRgbOut.resize(assembledFrameBytes);
+                }
+                assembledOutput = &assembledRgbOut;
+            }
+            if (!postprocessBatch(outputTensorData, outputTensorElements, outputTensorDtype,
+                                  0u, 1u, finishedFrame, assembledOutput, loopError)) {
+                return false;
+            }
+            if (resizeFinalOutput) {
+                resizeRgbBufferBilinear(
+                    assembledOutput->data(), outW, outH,
+                    rgbOut.data(), finalOutW, finalOutH);
+            }
+            iteration.previewRgb = rgbOut.data();
+            iteration.previewWidth = finalOutW;
+            iteration.previewHeight = finalOutH;
+            iteration.progressMessage =
+                "processed frame " + std::to_string(finishedFrame + 1)
+                + (totalFrames > 0 ? "/" + std::to_string(totalFrames) : "");
+            return true;
+        });
+
+    // A frame left on the card (the run was cancelled or failed part-way)
+    // has to finish before its buffers are released or reused.
+    if (overlappedPendingFrame >= 0) {
+        std::string drainError;
+        (void)impl_->waitForInference(modelId, drainError);
+        overlappedPendingFrame = -1;
+    }
 
     readTime = loopResult.readTime;
     const int frameIdx = loopResult.frameCount;
@@ -5808,8 +6247,17 @@ StageResult MiGraphXBackend::processVideoFile(
               << " infer=" << avgMs(inferenceTime)
               << " postprocess=" << avgMs(postprocessTime)
               << " write=" << avgMs(writeTime)
+              << " encoder_wait=" << avgMs(loopResult.sinkWaitTime)
               << " direct_final_encode=" << (directOutputEncode ? "on" : "off")
               << std::endl;
+    if (overlappedFrames) {
+        std::cout << "[migraphx] overlapped frames: of the infer time, avg_ms/frame"
+                  << " upload=" << avgMs(overlapUploadTime)
+                  << " wait_for_card=" << avgMs(overlapWaitTime)
+                  << " start_next=" << avgMs(overlapStartTime)
+                  << " copy_back=" << avgMs(overlapFetchTime)
+                  << std::endl;
+    }
 
     if (progressCb) {
         progressCb(1.0f, "MiGraphX inference complete — " + std::to_string(frameIdx) + " frames.");

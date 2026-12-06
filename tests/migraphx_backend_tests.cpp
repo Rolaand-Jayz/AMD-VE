@@ -66,7 +66,11 @@ void testDefaultCompileOptions() {
 
     ave::MiGraphXBackend backend;
     const auto opts = backend.compileOptions();
-    check(opts.offloadCopy, "default compile options should keep offload_copy enabled");
+#ifdef AVE_HAVE_HIP
+    check(!opts.offloadCopy, "with HIP the app should do its own copies by default");
+#else
+    check(opts.offloadCopy, "without HIP offload_copy has to stay enabled");
+#endif
     check(opts.precision == ave::MiGraphXPrecision::Fp16,
           "default compile precision should remain fp16");
 }
@@ -96,8 +100,13 @@ void testInvalidOffloadCopyEnvFallsBack() {
 
     ave::MiGraphXBackend backend;
     const auto opts = backend.compileOptions();
+#ifdef AVE_HAVE_HIP
+    check(!opts.offloadCopy,
+          "invalid AVE_MIGRAPHX_OFFLOAD_COPY should fall back to the default (offload_copy=0)");
+#else
     check(opts.offloadCopy,
           "invalid AVE_MIGRAPHX_OFFLOAD_COPY should fall back to offload_copy=1");
+#endif
 }
 
 }  // namespace

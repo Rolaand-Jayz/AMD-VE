@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
 #if defined(__unix__) || defined(__APPLE__)
 #  include <sys/wait.h>
 #  include <unistd.h>
@@ -33,6 +34,9 @@
 #endif
 
 #include "ave/observability.hpp"
+#include "ave/onnx_input_probe.hpp"
+#include "ave/onnx_fusable_activations.hpp"
+#include "ave/onnx_rgb8_tail.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/runtime_diagnostics.hpp"
 #include "ave/runtime_paths.hpp"
@@ -1042,8 +1046,14 @@ bool readBoolEnv(const char* name, bool defaultValue = false) {
     return defaultValue;
 }
 
+// Has to agree with compileOptionsFromEnv() in the MiGraphX backend: with HIP
+// the app does its own copies to and from the card (offload_copy=0).
 bool migraphxOffloadCopyEnabled() {
-    return readBoolEnv("AVE_MIGRAPHX_OFFLOAD_COPY", true);
+#ifdef AVE_HAVE_HIP
+    return readBoolEnv("AVE_MIGRAPHX_OFFLOAD_COPY", false);
+#else
+    return true;
+#endif
 }
 
 std::optional<int> preferredAmdDeviceIndexFromSettings() {
@@ -1319,6 +1329,109 @@ MiGraphXDriverEnv buildMiGraphXDriverEnv() {
     return env;
 }
 
+// How a model file is changed before it is handed to the compiler.
+struct OnnxCompilePrep {
+    bool packedRgbOutput = false;    // append the packed 8-bit tail (ave/onnx_rgb8_tail.hpp)
+    bool fusedActivations = false;   // rewrite activations (ave/onnx_fusable_activations.hpp)
+};
+
+bool envSwitchedOff(const char* name) {
+    const auto env = readNonEmptyEnv(name);
+    return env.has_value() && (*env == "0" || *env == "off" || *env == "false" || *env == "no");
+}
+
+// Decides the preparation for a model: each step applies when the model
+// qualifies for it, and AVE_MIGRAPHX_RGB8_OUTPUT=0 / AVE_MIGRAPHX_FUSE_ACTIVATIONS=0
+// turn the steps off. What the model qualifies for is cached per file state,
+// since finding out means reading the model.
+OnnxCompilePrep onnxCompilePrepFor(const std::filesystem::path& sourcePath) {
+    OnnxCompilePrep qualifies;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(sourcePath, ec);
+    if (ec || sourcePath.extension() != ".onnx") {
+        return qualifies;
+    }
+    const auto mtime = std::filesystem::last_write_time(sourcePath, ec);
+    const std::string key = sourcePath.string() + '|' + std::to_string(size) + '|'
+        + std::to_string(mtime.time_since_epoch().count());
+    static std::mutex cacheMutex;
+    static std::unordered_map<std::string, OnnxCompilePrep> cache;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            qualifies = it->second;
+            cached = true;
+        }
+    }
+    if (!cached) {
+        std::ifstream in(sourcePath, std::ios::binary);
+        if (in) {
+            const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+            std::string reason;
+            std::size_t rewritten = 0;
+            qualifies.packedRgbOutput = appendOnnxRgb8OutputTail(bytes, reason).has_value();
+            qualifies.fusedActivations =
+                rewriteOnnxActivationsForFusion(bytes, rewritten, reason).has_value();
+        }
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache[key] = qualifies;
+    }
+    OnnxCompilePrep prep = qualifies;
+    if (envSwitchedOff("AVE_MIGRAPHX_RGB8_OUTPUT")) {
+        prep.packedRgbOutput = false;
+    }
+    if (envSwitchedOff("AVE_MIGRAPHX_FUSE_ACTIVATIONS")) {
+        prep.fusedActivations = false;
+    }
+    return prep;
+}
+
+// Writes the prepared copy of `source` to `dest`. `steps` lists what was done,
+// for the log. False with `reason` set when a step that `prep` asks for cannot
+// be applied or a file cannot be read or written.
+bool writePreparedOnnx(const std::filesystem::path& source,
+                       const std::filesystem::path& dest,
+                       const OnnxCompilePrep& prep,
+                       std::string& steps,
+                       std::string& reason) {
+    std::ifstream in(source, std::ios::binary);
+    if (!in) {
+        reason = "Cannot read " + source.string() + '.';
+        return false;
+    }
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    steps.clear();
+    if (prep.fusedActivations) {
+        std::size_t rewritten = 0;
+        auto fused = rewriteOnnxActivationsForFusion(bytes, rewritten, reason);
+        if (!fused.has_value()) {
+            return false;
+        }
+        bytes = std::move(*fused);
+        steps += std::to_string(rewritten) + " activations folded into their convolutions";
+    }
+    if (prep.packedRgbOutput) {
+        auto packed = appendOnnxRgb8OutputTail(bytes, reason);
+        if (!packed.has_value()) {
+            return false;
+        }
+        bytes = std::move(*packed);
+        steps += steps.empty() ? "packed 8-bit RGB output" : ", packed 8-bit RGB output";
+    }
+    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out) {
+        std::error_code ec;
+        std::filesystem::remove(dest, ec);
+        reason = "Cannot write " + dest.string() + '.';
+        return false;
+    }
+    return true;
+}
+
 obs::ArtifactManifestFields buildArtifactManifestFields(const std::filesystem::path& sourcePath,
                                                        ModelPrecision precision,
                                                        const MiGraphXDriverEnv& env,
@@ -1341,6 +1454,9 @@ obs::ArtifactManifestFields buildArtifactManifestFields(const std::filesystem::p
     }
     fields.sourceFingerprint = obs::buildArtifactSourceFingerprint(sourcePath.string());
     fields.offloadCopy = offloadCopy ? "1" : "0";
+    const OnnxCompilePrep prep = onnxCompilePrepFor(sourcePath);
+    fields.outputFormat = prep.packedRgbOutput ? "rgb8" : "float";
+    fields.activations = prep.fusedActivations ? "fused" : "native";
     fields.precision = compilePrecisionTag(precision);
     fields.compileProfile = env.profileLabel;
     fields.disableMlir = env.disableMlir;
@@ -1358,6 +1474,134 @@ obs::ArtifactManifestFields buildArtifactManifestFields(const std::filesystem::p
 
 std::filesystem::path manifestPathForArtifact(const std::filesystem::path& artifactPath) {
     return artifactPath.string() + ".manifest";
+}
+
+// ── Failed-compile memory ───────────────────────────────────────────
+// Heap limit for one migraphx-driver compile, in MB (0 = none).
+// AVE_MIGRAPHX_COMPILE_MEM_LIMIT_MB overrides the default of 60% of the
+// machine's RAM.
+std::int64_t compileMemoryLimitMb() {
+    if (const char* env = std::getenv("AVE_MIGRAPHX_COMPILE_MEM_LIMIT_MB"); env != nullptr) {
+        try {
+            return std::max<std::int64_t>(std::stoll(env), 0);
+        } catch (...) {
+            // fall through to the default
+        }
+    }
+#if defined(__unix__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && pageSize > 0) {
+        const std::int64_t totalMb = static_cast<std::int64_t>(pages)
+            * static_cast<std::int64_t>(pageSize) / (1024 * 1024);
+        return totalMb * 6 / 10;
+    }
+#endif
+    return 0;
+}
+
+// A migraphx-driver crash (e.g. an internal pass assertion) is deterministic
+// for a given model, MIGraphX build, GPU and option set. Without a record of
+// it, every render retries the same doomed compile and loses tens of seconds
+// before falling back. The marker stores the artifact manifest fields plus a
+// key built from the driver command line and every MIGRAPHX_* environment
+// variable, so upgrading MIGraphX, changing the GPU, the model file, the
+// compile options or any MIGraphX tuning variable retries automatically.
+// AVE_MIGRAPHX_RETRY_FAILED_COMPILES=1 forces a retry.
+std::filesystem::path failedCompileMarkerPath(const std::filesystem::path& artifactPath) {
+    return artifactPath.string() + ".compile-failed";
+}
+
+std::string failedCompileKey(const std::string& driverCommand) {
+    std::vector<std::string> migraphxEnv;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        if (std::strncmp(*e, "MIGRAPHX_", 9) == 0) {
+            migraphxEnv.emplace_back(*e);
+        }
+    }
+    std::sort(migraphxEnv.begin(), migraphxEnv.end());
+    std::string key = driverCommand;
+    for (const auto& kv : migraphxEnv) {
+        key += ' ';
+        key += kv;
+    }
+    for (char& c : key) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return key;
+}
+
+bool retryFailedCompilesRequested() {
+    const char* v = std::getenv("AVE_MIGRAPHX_RETRY_FAILED_COMPILES");
+    return v != nullptr && *v != '\0' && std::string(v) != "0";
+}
+
+// True when an earlier compile with identical inputs crashed; `summary`
+// receives the recorded reason.
+bool knownFailedCompile(const std::filesystem::path& artifactPath,
+                        const obs::ArtifactManifestFields& fields,
+                        const std::string& key,
+                        std::string& summary) {
+    const auto marker = failedCompileMarkerPath(artifactPath);
+    if (!fileExists(marker)) return false;
+    std::string mismatch;
+    if (!obs::validateArtifactManifest(marker.string(), fields, mismatch)) return false;
+    std::ifstream in(marker);
+    std::string line;
+    bool keyMatches = false;
+    while (std::getline(in, line)) {
+        if (line.rfind("compile_key=", 0) == 0) {
+            keyMatches = line.substr(12) == key;
+        } else if (line.rfind("failure=", 0) == 0) {
+            summary = line.substr(8);
+        }
+    }
+    return keyMatches;
+}
+
+void recordFailedCompile(const std::filesystem::path& artifactPath,
+                         const obs::ArtifactManifestFields& fields,
+                         const std::string& key,
+                         const std::string& failure) {
+    const auto marker = failedCompileMarkerPath(artifactPath);
+    std::string error;
+    if (!obs::writeArtifactManifest(marker.string(), fields, error)) {
+        std::cout << "[auto-compile] Could not record failed compile: " << error << std::endl;
+        return;
+    }
+    std::string oneLine = failure;
+    for (char& c : oneLine) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    std::ofstream out(marker, std::ios::app);
+    out << "compile_key=" << key << '\n' << "failure=" << oneLine << '\n';
+}
+
+void clearFailedCompile(const std::filesystem::path& artifactPath) {
+    std::error_code ec;
+    std::filesystem::remove(failedCompileMarkerPath(artifactPath), ec);
+}
+
+// Artifacts of models whose ONNX labels the spatial axes the wrong way round
+// were compiled transposed (a 960x540 request produced a 540x960 program,
+// doubling the work per frame) until compiles bound the input shape by axis
+// position. Such an artifact is trusted only if its manifest records that.
+bool artifactInputShapeTrusted(const std::filesystem::path& sourcePath,
+                               const std::filesystem::path& artifactPath,
+                               std::string& reason) {
+    std::string probeError;
+    const auto input = probeOnnxImageInput(sourcePath.string(), probeError);
+    if (!input.has_value() || !input->spatialAxesDynamic() || !input->spatialAxisNamesSwapped()) {
+        return true;
+    }
+    std::ifstream in(manifestPathForArtifact(artifactPath));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("input_shape=", 0) == 0) return true;
+    }
+    reason = "Compiled before explicit input shapes; this model names its width/height axes "
+             "the wrong way round, so the cached program is transposed.";
+    return false;
 }
 
 std::optional<std::filesystem::path> validateCompiledArtifactCandidate(
@@ -1384,7 +1628,8 @@ std::optional<std::filesystem::path> validateCompiledArtifactCandidate(
     std::string mismatchReason;
     if (!obs::validateArtifactManifest(manifestPathForArtifact(artifactPath).string(),
                                        expectedFields,
-                                       mismatchReason)) {
+                                       mismatchReason) ||
+        !artifactInputShapeTrusted(sourcePath, artifactPath, mismatchReason)) {
         return std::nullopt;
     }
     return artifactPath;
@@ -1726,9 +1971,42 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
                    "Preparing symbolic input dimensions for migraphx-driver…");
     }
 
+    // Prepared model: when the manifest asks for the packed 8-bit output or
+    // the fused activations, compile a changed copy of the model. The copy sits
+    // beside the model (so external weight files still resolve) and is removed
+    // once the compile is over.
+    std::filesystem::path compileOnnxPath = onnxPath;
+    struct PreparedCopyGuard {
+        std::filesystem::path path;
+        ~PreparedCopyGuard() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } preparedCopy;
+    OnnxCompilePrep prep;
+    prep.packedRgbOutput = manifestFields.outputFormat == "rgb8";
+    prep.fusedActivations = manifestFields.activations == "fused";
+    if (prep.packedRgbOutput || prep.fusedActivations) {
+        std::filesystem::path preparedPath = onnxPath;
+        preparedPath += ".ave-prepared";
+        std::string steps;
+        std::string prepReason;
+        if (!writePreparedOnnx(onnxPath, preparedPath, prep, steps, prepReason)) {
+            error = "Cannot prepare '" + onnxPath.string() + "' for compiling: " + prepReason
+                  + " Set AVE_MIGRAPHX_RGB8_OUTPUT=0 and AVE_MIGRAPHX_FUSE_ACTIVATIONS=0 to"
+                    " compile the model as it is.";
+            return false;
+        }
+        preparedCopy.path = preparedPath;
+        compileOnnxPath = preparedPath;
+        std::cout << "[auto-compile] preparing '" << modelId << "': " << steps << std::endl;
+    }
+
     std::ostringstream cmd;
     cmd << shellQuote(driverPath->string()) << " compile"
-        << " --onnx " << shellQuote(onnxPath.string())
+        << " --onnx " << shellQuote(compileOnnxPath.string())
         << " --gpu"
         << " --output " << shellQuote(mxrPath.string());
     if (migraphxOffloadCopyEnabled()) {
@@ -1744,7 +2022,25 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         cmd << " --exhaustive-tune";
     }
 
-    appendDriverDimParamFallback(cmd, compileWidth, compileHeight, compileBatch);
+    // Bind the frame size by axis position when the model has a single image
+    // input with symbolic spatial axes: binding by dim_param name compiles a
+    // transposed program for exports that call the NCHW height axis "width".
+    std::string inputProbeError;
+    const auto imageInput = probeOnnxImageInput(onnxPath.string(), inputProbeError);
+    const bool explicitInputShape = imageInput.has_value() && imageInput->spatialAxesDynamic();
+    std::string explicitInputShapeText;
+    if (explicitInputShape) {
+        const auto dims = imageInput->driverInputDim(compileWidth, compileHeight, compileBatch);
+        cmd << " --input-dim";
+        for (const auto& d : dims) {
+            cmd << ' ' << shellQuote(d);
+        }
+        for (std::size_t i = 1; i < dims.size(); ++i) {
+            explicitInputShapeText += (i > 1 ? "x" : "") + dims[i];
+        }
+    } else {
+        appendDriverDimParamFallback(cmd, compileWidth, compileHeight, compileBatch);
+    }
 
     const char* timeoutEnv = std::getenv("AVE_MIGRAPHX_COMPILE_TIMEOUT_SEC");
     int timeoutSeconds = 45 * 60;
@@ -1758,7 +2054,15 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
     if (timeoutSeconds < 60) { timeoutSeconds = 60; }
 
     const bool timeoutAvailable = process_observer::commandInPath("timeout");
+    // Some model/frame-size pairs make the compiler allocate without bound
+    // (Real-ESRGAN x4 at 1920x1080 passed 55 GB of RAM and swap and took the
+    // desktop down). Cap its heap so such a compile fails on its own instead.
+    const std::int64_t memoryLimitMb = compileMemoryLimitMb();
+    const bool memoryLimited = memoryLimitMb > 0 && process_observer::commandInPath("prlimit");
     std::ostringstream wrappedCmd;
+    if (memoryLimited) {
+        wrappedCmd << "prlimit --data=" << memoryLimitMb * 1024 * 1024 << ' ';
+    }
     if (timeoutAvailable) {
         wrappedCmd << "timeout --foreground " << timeoutSeconds << "s " << cmd.str();
     } else {
@@ -1769,6 +2073,20 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         driverEnv.overrides);
     const std::string cmdStr = wrappedCmd.str() + " 2>&1";
 
+    const std::string failedKey = failedCompileKey(cmd.str());
+    if (std::string recorded; !retryFailedCompilesRequested() &&
+                              knownFailedCompile(mxrPath, manifestFields, failedKey, recorded)) {
+        error = "Skipped compiling '" + modelId + "': it already failed with this MIGraphX "
+                "version, GPU, model file and settings (" + recorded + "). "
+                "Set AVE_MIGRAPHX_RETRY_FAILED_COMPILES=1 or delete '"
+              + failedCompileMarkerPath(mxrPath).string() + "' to try again.";
+        std::cout << "[auto-compile] " << error << std::endl;
+        if (progressCb) {
+            progressCb(modelId, 0.0f, "Skipped: this model is known to fail to compile here");
+        }
+        return false;
+    }
+
     if (progressCb) {
         progressCb(modelId, 0.03f, "Using symbolic dimension mapping for migraphx-driver…");
     }
@@ -1778,68 +2096,107 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             + " compile profile)…");
     }
 
-    std::atomic<bool> compileDone{false};
-    std::atomic<int> compileExit{-1};
     std::string lastOutputLine;
     std::string capturedOutput;
     std::mutex outputMtx;
-
-    std::thread compileThread([&]() {
-        const int rc = process_observer::runObservedCommand(
-            cmdStr,
-            compilerEnv,
-            [&](const std::string& line) {
-                if (line.empty()) {
-                    return;
-                }
-                std::lock_guard<std::mutex> lk(outputMtx);
-                lastOutputLine = line;
-                if (capturedOutput.size() < 16384) {
-                    capturedOutput.append(line);
-                    capturedOutput.push_back('\n');
-                }
-            });
-        compileExit.store(rc);
-        compileDone.store(true);
-    });
-
-    // Poll at 500 ms for fast completion detection; report progress every 2 s
-    // to avoid flooding the GUI with updates during a 10-45 minute compile.
-    int elapsedMs = 0;
-    while (!compileDone.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        if (compileDone.load()) { break; }
-        elapsedMs += 500;
-        if (elapsedMs % 2000 != 0) { continue; }
-        if (progressCb) {
-            std::string line;
-            {
-                std::lock_guard<std::mutex> lk(outputMtx);
-                line = lastOutputLine;
-            }
-            const int elapsedSec = elapsedMs / 1000;
-            const int mins = elapsedSec / 60;
-            const int secs = elapsedSec % 60;
-            std::ostringstream status;
-            status << "migraphx-driver compiling… "
-                   << mins << "m " << secs << "s elapsed";
-            if (!line.empty()) { status << " — " << line; }
-            progressCb(modelId, -1.0f, status.str());
-        }
-    }
-    compileThread.join();
-
-    const int rawRc = compileExit.load();
-    int exitCode = rawRc;
+    int rawRc = -1;
+    int exitCode = -1;
     int signalNum = 0;
+    // MIGraphX 2.19 can abort in its simplify_algebra pass on some ESRGAN-style
+    // graphs ("simplify_algebra pass produces invalid program"). That pass only
+    // rewrites algebra for speed; compiling without it yields a working
+    // program, so retry once with it disabled when exactly that happens.
+    auto attemptEnv = compilerEnv;
+    bool passWorkaroundApplied = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::atomic<bool> compileDone{false};
+        std::atomic<int> compileExit{-1};
+        {
+            std::lock_guard<std::mutex> lk(outputMtx);
+            lastOutputLine.clear();
+            capturedOutput.clear();
+        }
+
+        std::thread compileThread([&]() {
+            const int rc = process_observer::runObservedCommand(
+                cmdStr,
+                attemptEnv,
+                [&](const std::string& line) {
+                    if (line.empty()) {
+                        return;
+                    }
+                    std::lock_guard<std::mutex> lk(outputMtx);
+                    lastOutputLine = line;
+                    if (capturedOutput.size() < 16384) {
+                        capturedOutput.append(line);
+                        capturedOutput.push_back('\n');
+                    }
+                });
+            compileExit.store(rc);
+            compileDone.store(true);
+        });
+
+        // Poll at 500 ms for fast completion detection; report progress every 2 s
+        // to avoid flooding the GUI with updates during a 10-45 minute compile.
+        int elapsedMs = 0;
+        while (!compileDone.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (compileDone.load()) { break; }
+            elapsedMs += 500;
+            if (elapsedMs % 2000 != 0) { continue; }
+            if (progressCb) {
+                std::string line;
+                {
+                    std::lock_guard<std::mutex> lk(outputMtx);
+                    line = lastOutputLine;
+                }
+                const int elapsedSec = elapsedMs / 1000;
+                const int mins = elapsedSec / 60;
+                const int secs = elapsedSec % 60;
+                std::ostringstream status;
+                status << "migraphx-driver compiling… "
+                       << mins << "m " << secs << "s elapsed";
+                if (!line.empty()) { status << " — " << line; }
+                progressCb(modelId, -1.0f, status.str());
+            }
+        }
+        compileThread.join();
+
+        rawRc = compileExit.load();
+        exitCode = rawRc;
+        signalNum = 0;
 #if defined(__unix__) || defined(__APPLE__)
-    if (WIFEXITED(rawRc)) {
-        exitCode = WEXITSTATUS(rawRc);
-    } else if (WIFSIGNALED(rawRc)) {
-        signalNum = WTERMSIG(rawRc);
-        exitCode = 128 + signalNum;
-    }
+        if (WIFEXITED(rawRc)) {
+            exitCode = WEXITSTATUS(rawRc);
+        } else if (WIFSIGNALED(rawRc)) {
+            signalNum = WTERMSIG(rawRc);
+            exitCode = 128 + signalNum;
+        }
 #endif
+
+        const bool alreadyDisabled =
+            std::getenv("MIGRAPHX_DISABLE_PASSES") != nullptr ||
+            std::any_of(attemptEnv.begin(), attemptEnv.end(),
+                        [](const auto& kv) { return kv.first == "MIGRAPHX_DISABLE_PASSES"; });
+        bool simplifyAlgebraCrash = false;
+        {
+            std::lock_guard<std::mutex> lk(outputMtx);
+            simplifyAlgebraCrash = capturedOutput.find(
+                "simplify_algebra pass produces invalid program") != std::string::npos;
+        }
+        if (exitCode != 0 && simplifyAlgebraCrash && !alreadyDisabled && !passWorkaroundApplied) {
+            passWorkaroundApplied = true;
+            attemptEnv.emplace_back("MIGRAPHX_DISABLE_PASSES", "simplify_algebra");
+            std::cout << "[auto-compile] MIGraphX simplify_algebra pass crashed on '" << modelId
+                      << "'; retrying with MIGRAPHX_DISABLE_PASSES=simplify_algebra" << std::endl;
+            if (progressCb) {
+                progressCb(modelId, 0.05f,
+                           "Retrying compile without the simplify_algebra pass (MIGraphX workaround)…");
+            }
+            continue;
+        }
+        break;
+    }  // compile attempts
 
     if (exitCode != 0) {
         std::ostringstream msg;
@@ -1865,17 +2222,45 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
             std::lock_guard<std::mutex> lk(outputMtx);
             driverOutput = capturedOutput.empty() ? lastOutputLine : capturedOutput;
         }
+        const bool outOfMemory =
+            driverOutput.find("bad_alloc") != std::string::npos ||
+            driverOutput.find("Cannot allocate memory") != std::string::npos ||
+            driverOutput.find("Resource temporarily unavailable") != std::string::npos;
+        if (memoryLimited && outOfMemory) {
+            msg << "\nThe compiler ran out of memory under its " << memoryLimitMb
+                << " MB limit: this model at this frame size needs more memory than is safe"
+                   " to give it on this machine. Use a smaller frame size, tiles, or a lighter"
+                   " model; AVE_MIGRAPHX_COMPILE_MEM_LIMIT_MB changes the limit (0 removes it).";
+        }
         msg << "\nCompile environment:\n" << driverEnvSummary;
         if (!driverOutput.empty()) {
             msg << "\nDriver output:\n" << driverOutput;
         }
         error = msg.str();
+        // Remember crashes and plain failures; not timeouts, launch failures
+        // or kills from outside (Ctrl+C, OOM killer, TERM), which can differ
+        // next time.
+        const bool externalKill = signalNum == 2 || signalNum == 9 || signalNum == 15 ||
+                                  exitCode == 130 || exitCode == 137 || exitCode == 143;
+        const bool timedOut = timeoutAvailable && exitCode == 124;
+        if (rawRc != -1 && !externalKill && !timedOut) {
+            std::string reason = "migraphx-driver exit " + std::to_string(exitCode);
+            {
+                std::lock_guard<std::mutex> lk(outputMtx);
+                const auto pos = capturedOutput.find("Error ");
+                if (pos != std::string::npos) {
+                    reason += ": " + capturedOutput.substr(pos, capturedOutput.find('\n', pos) - pos);
+                }
+            }
+            recordFailedCompile(mxrPath, manifestFields, failedKey, reason);
+        }
         if (progressCb) {
             progressCb(modelId, 0.0f,
                 "Compilation failed (exit " + std::to_string(exitCode) + ")");
         }
         return false;
     }
+    clearFailedCompile(mxrPath);
 
     if (!fileExists(mxrPath)) {
         error = "migraphx-driver ran but output file not found: " + mxrPath.string();
@@ -1892,6 +2277,12 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         error = "Compiled artifact could not be validated for reuse: " + manifestError;
         if (progressCb) { progressCb(modelId, 0.0f, "Compilation failed: manifest write"); }
         return false;
+    }
+    if (explicitInputShape) {
+        // Marks the artifact as compiled with an explicit input shape; see
+        // artifactInputShapeTrusted().
+        std::ofstream manifestOut(manifestPathForArtifact(mxrPath), std::ios::app);
+        manifestOut << "input_shape=" << explicitInputShapeText << '\n';
     }
 
     if (progressCb) { progressCb(modelId, 1.0f, "Compilation complete."); }
@@ -2422,7 +2813,8 @@ std::optional<std::string> ModelManager::validatedCompiledArtifactPath(
     std::string mismatchReason;
     if (!obs::validateArtifactManifest(manifestPathForArtifact(artifactPath).string(),
                                        expectedFields,
-                                       mismatchReason)) {
+                                       mismatchReason) ||
+        !artifactInputShapeTrusted(sourcePath, artifactPath, mismatchReason)) {
         if (validationDetail != nullptr) {
             *validationDetail = mismatchReason;
         }

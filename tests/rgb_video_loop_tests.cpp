@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -254,6 +256,137 @@ void testVideoFrameEncodeLoopWritesProbeableOutput() {
     cleanupTestClip();
 }
 
+// Records what the loop submits, in order.
+class RecordingSink : public ave::frame_io::IRgbVideoFrameSink {
+public:
+    bool acquireBuffer(std::vector<std::uint8_t>& buffer, std::string& /*error*/) override {
+        ++acquired;
+        buffer.assign(24u, 0u);
+        return true;
+    }
+    bool submitFrame(int frameIdx, std::vector<std::uint8_t>&& buffer,
+                     std::string& /*error*/) override {
+        indices.push_back(frameIdx);
+        frames.push_back(std::move(buffer));
+        return true;
+    }
+    bool writerFailed() const override { return false; }
+    std::string writerFailure() const override { return {}; }
+    std::chrono::nanoseconds totalWriteTime() const override { return {}; }
+
+    int acquired = 0;
+    std::vector<int> indices;
+    std::vector<std::vector<std::uint8_t>> frames;
+};
+
+// A processor that works one frame behind: each call starts the frame it is
+// given and hands back the one before it; the last comes out through flush.
+void testVideoFrameEncodeLoopAcceptsFramesOneCallLate() {
+    const auto inputPath = prepareTestClip();
+    if (inputPath.empty()) {
+        return;
+    }
+
+    ave::RgbVideoLoopOptions options;
+    options.inputVideo = inputPath.string();
+    options.inputWidth = 4;
+    options.inputHeight = 2;
+    options.outputWidth = 4;
+    options.outputHeight = 2;
+    options.fps = 2.0;
+    options.backendTag = "video-frame-encode-loop-late-test";
+    options.progressLabel = "Video frame encode loop (one frame behind)";
+
+    // What an ordinary processor produces, for comparison.
+    RecordingSink direct;
+    std::string error;
+    const auto directResult = ave::runVideoFrameEncodeLoop(
+        options,
+        direct,
+        [](const ave::frame_io::VideoFramePacket& inputFrame,
+           std::vector<std::uint8_t>& outputRgb,
+           int /*frameIdx*/,
+           ave::RgbVideoSourceLoopIteration& /*iteration*/,
+           std::string& /*loopError*/) {
+            outputRgb = inputFrame.rgb24;
+            return true;
+        },
+        {},
+        error);
+    check(directResult.stageResult == ave::StageResult::Processed && direct.frames.size() == 2u,
+          "the comparison run should produce both frames");
+
+    RecordingSink late;
+    std::vector<std::uint8_t> held;
+    bool holding = false;
+    int flushCalls = 0;
+    const auto result = ave::runVideoFrameEncodeLoop(
+        options,
+        late,
+        [&](const ave::frame_io::VideoFramePacket& inputFrame,
+            std::vector<std::uint8_t>& outputRgb,
+            int /*frameIdx*/,
+            ave::RgbVideoSourceLoopIteration& iteration,
+            std::string& /*loopError*/) {
+            if (holding) {
+                outputRgb = held;
+            } else {
+                iteration.outputReady = false;
+            }
+            held = inputFrame.rgb24;
+            holding = true;
+            return true;
+        },
+        {},
+        error,
+        [&](std::vector<std::uint8_t>& outputRgb,
+            ave::RgbVideoSourceLoopIteration& iteration,
+            std::string& /*loopError*/) {
+            ++flushCalls;
+            if (!holding) {
+                iteration.outputReady = false;
+                return true;
+            }
+            outputRgb = held;
+            holding = false;
+            return true;
+        });
+
+    check(result.stageResult == ave::StageResult::Processed,
+          "a processor working one frame behind should complete");
+    check(result.frameCount == 2, "every frame should be counted once it is submitted");
+    check(late.indices == std::vector<int>({0, 1}),
+          "frames handed back late should still be submitted in order from 0");
+    check(late.frames == direct.frames,
+          "frames handed back late should be the same pictures in the same order");
+    check(flushCalls == 1, "the one outstanding frame should be collected with one flush call");
+    check(late.acquired == 2,
+          "a call that hands nothing back should keep its buffer for the next call");
+
+    // Without a flush callback the loop must not silently drop the last frame.
+    RecordingSink dropped;
+    holding = false;
+    const auto droppedResult = ave::runVideoFrameEncodeLoop(
+        options,
+        dropped,
+        [&](const ave::frame_io::VideoFramePacket& /*inputFrame*/,
+            std::vector<std::uint8_t>& /*outputRgb*/,
+            int /*frameIdx*/,
+            ave::RgbVideoSourceLoopIteration& iteration,
+            std::string& /*loopError*/) {
+            iteration.outputReady = holding;
+            holding = true;
+            return true;
+        },
+        {},
+        error);
+    check(droppedResult.stageResult == ave::StageResult::Error &&
+              error.find("kept") != std::string::npos,
+          "a frame left behind at the end of the stream should be an error");
+
+    cleanupTestClip();
+}
+
 }  // namespace
 
 int main() {
@@ -261,5 +394,6 @@ int main() {
     testRgbVideoSourceLoopCountsFrames();
     testVideoFrameSourceLoopCountsFramesWithPacketInput();
     testVideoFrameEncodeLoopWritesProbeableOutput();
+    testVideoFrameEncodeLoopAcceptsFramesOneCallLate();
     return 0;
 }

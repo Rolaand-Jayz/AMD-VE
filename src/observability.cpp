@@ -11,9 +11,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 #include <unordered_map>
 
@@ -168,6 +171,8 @@ void logMiGraphXEnvironment(const ArtifactManifestFields& effective,
               << "  precision=" << effective.precision << '\n'
               << "  compile_profile=" << effective.compileProfile << '\n'
               << "  offload_copy=" << effective.offloadCopy << '\n'
+              << "  output_format=" << (effective.outputFormat.empty() ? "float" : effective.outputFormat) << '\n'
+              << "  activations=" << (effective.activations.empty() ? "native" : effective.activations) << '\n'
               << "  MIGRAPHX_DISABLE_MLIR=" << effective.disableMlir << '\n'
               << "  MIGRAPHX_ENABLE_NHWC=" << effective.enableNhwc << '\n'
               << "  MIGRAPHX_ENABLE_CK=" << effective.enableCk << '\n'
@@ -217,6 +222,25 @@ std::string buildArtifactSourceFingerprint(const std::string& sourcePath) {
         return "unreadable";
     }
 
+    // Hashing reads the whole model, and every artifact check asks again, so
+    // remember the result until the file's size or modification time changes.
+    std::error_code mtimeEc;
+    const auto mtime = std::filesystem::last_write_time(path, mtimeEc);
+    std::error_code absEc;
+    const auto absolute = std::filesystem::absolute(path, absEc);
+    using CacheKey = std::tuple<std::string, std::uintmax_t, long long>;
+    static std::mutex cacheMutex;
+    static std::map<CacheKey, std::string> cache;
+    const bool cacheable = !mtimeEc && !absEc;
+    const CacheKey key{absolute.string(), fileSize,
+                       cacheable ? static_cast<long long>(mtime.time_since_epoch().count()) : 0LL};
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            return it->second;
+        }
+    }
+
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
         return "unreadable";
@@ -239,6 +263,10 @@ std::string buildArtifactSourceFingerprint(const std::string& sourcePath) {
 
     std::ostringstream out;
     out << fileSize << ":" << hexFingerprint(hash);
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache[key] = out.str();
+    }
     return out.str();
 }
 
@@ -287,6 +315,8 @@ bool writeArtifactManifest(const std::string&            manifestPath,
         << "onnx_mtime="       << f.onnxMtimeStr     << '\n'
         << "source_fingerprint=" << f.sourceFingerprint << '\n'
         << "offload_copy="     << f.offloadCopy      << '\n'
+        << "output_format="    << (f.outputFormat.empty() ? "float" : f.outputFormat) << '\n'
+        << "activations="      << (f.activations.empty() ? "native" : f.activations) << '\n'
         << "precision="        << f.precision        << '\n'
         << "compile_profile="  << f.compileProfile   << '\n'
         << "disable_mlir="     << f.disableMlir      << '\n'
@@ -361,6 +391,22 @@ bool validateArtifactManifest(const std::string&            manifestPath,
         return true;
     };
 
+    // Fields added after the first manifests were written: an artifact whose
+    // manifest lacks the line was compiled the old way, which `fallback` names
+    // (the model's float output, its activations as the model has them).
+    auto checkOrDefault = [&](const std::string& key, const std::string& expectedValue,
+                              const std::string& fallback) -> bool {
+        const std::string exp = expectedValue.empty() ? fallback : expectedValue;
+        const auto it = stored.find(key);
+        const std::string have = it == stored.end() ? fallback : it->second;
+        if (have != exp) {
+            mismatchReason = "Manifest field '" + key + "' mismatch: stored='" + have
+                           + "' expected='" + exp + "'.";
+            return false;
+        }
+        return true;
+    };
+
     return check("manifest_schema", expected.manifestSchemaVersion)
         && check("migraphx_version", expected.migraphxVersion)
         && check("rocm_version",     expected.rocmVersion)
@@ -369,18 +415,20 @@ bool validateArtifactManifest(const std::string&            manifestPath,
         && check("onnx_mtime",       expected.onnxMtimeStr)
         && check("source_fingerprint", expected.sourceFingerprint)
         && check("offload_copy",     expected.offloadCopy)
+        && checkOrDefault("output_format", expected.outputFormat, "float")
+        && checkOrDefault("activations", expected.activations, "native")
         && check("precision",        expected.precision)
         && check("compile_profile",  expected.compileProfile)
         && check("disable_mlir",     expected.disableMlir)
         && check("enable_nhwc",      expected.enableNhwc)
         && check("enable_ck",        expected.enableCk)
-        && check("problem_cache_path", expected.problemCachePath)
-        && check("miopen_user_db_path", expected.miopenUserDbPath)
-        && check("miopen_custom_cache_dir", expected.miopenCustomCacheDir)
         && check("miopen_find_mode", expected.miopenFindMode)
-        && check("miopen_compile_parallel_level", expected.miopenCompileParallelLevel)
-        && check("visible_devices", expected.visibleDevices)
-        && check("runtime_fingerprint", expected.runtimeFingerprint);
+        && check("visible_devices", expected.visibleDevices);
+    // Recorded for diagnostics but not compared: the tuning-cache locations,
+    // the compile thread count and runtime_fingerprint (a hash of the fields
+    // checked above plus the thread count) don't change the compiled program.
+    // Comparing them made a different cache folder or MIOPEN_COMPILE_PARALLEL_LEVEL
+    // throw away every compiled model and recompile it, minutes each.
 }
 
 }  // namespace obs

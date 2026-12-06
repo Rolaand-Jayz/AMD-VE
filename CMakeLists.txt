@@ -328,6 +328,9 @@ add_library(ave_core
     src/runtime_diagnostics.cpp
     src/scene_detector.cpp
     src/source_prep.cpp
+    src/onnx_fusable_activations.cpp
+    src/onnx_input_probe.cpp
+    src/onnx_rgb8_tail.cpp
     src/encoder_args.cpp
     src/stage.cpp
     src/telemetry.cpp
@@ -583,6 +586,33 @@ target_include_directories(source_prep_tests PRIVATE include)
 target_compile_definitions(source_prep_tests PRIVATE ${AVE_COMPILE_DEFS})
 ave_add_warnings(source_prep_tests)
 add_test(NAME source_prep_tests COMMAND source_prep_tests)
+
+add_executable(onnx_input_probe_tests
+    tests/onnx_input_probe_tests.cpp
+    src/onnx_input_probe.cpp
+)
+target_include_directories(onnx_input_probe_tests PRIVATE include)
+target_compile_definitions(onnx_input_probe_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(onnx_input_probe_tests)
+add_test(NAME onnx_input_probe_tests COMMAND onnx_input_probe_tests)
+
+add_executable(onnx_rgb8_tail_tests
+    tests/onnx_rgb8_tail_tests.cpp
+    src/onnx_rgb8_tail.cpp
+)
+target_include_directories(onnx_rgb8_tail_tests PRIVATE include)
+target_compile_definitions(onnx_rgb8_tail_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(onnx_rgb8_tail_tests)
+add_test(NAME onnx_rgb8_tail_tests COMMAND onnx_rgb8_tail_tests)
+
+add_executable(onnx_fusable_activations_tests
+    tests/onnx_fusable_activations_tests.cpp
+    src/onnx_fusable_activations.cpp
+)
+target_include_directories(onnx_fusable_activations_tests PRIVATE include)
+target_compile_definitions(onnx_fusable_activations_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(onnx_fusable_activations_tests)
+add_test(NAME onnx_fusable_activations_tests COMMAND onnx_fusable_activations_tests)
 
 add_executable(encoder_args_tests
     tests/encoder_args_tests.cpp
