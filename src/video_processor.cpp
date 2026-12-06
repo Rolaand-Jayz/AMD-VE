@@ -1,6 +1,8 @@
 #include "ave/video_processor.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
@@ -12,6 +14,7 @@
 #include "ave/stage.hpp"
 #include "ave/telemetry.hpp"
 #include "ave/types.hpp"
+#include "ave/video_probe.hpp"
 
 namespace ave {
 
@@ -24,6 +27,36 @@ struct StageTimingEntry {
     std::string outcome;
     double milliseconds = 0.0;
 };
+
+// How much an upscale stage that leaves the model to "automatic" has to
+// enlarge the source: the larger of the width and height ratios, or 0 when
+// the stage names its model, has no target size, or the source cannot be
+// probed.
+double requiredUpscaleFactor(const EnhancementStage& stage, const std::string& inputPath) {
+    if (stage.kind != StageKind::Upscale) {
+        return 0.0;
+    }
+    for (const char* key : {"model", "model_path"}) {
+        const auto it = stage.params.find(key);
+        if (it != stage.params.end() && std::holds_alternative<std::string>(it->second)
+            && !std::get<std::string>(it->second).empty()) {
+            return 0.0;
+        }
+    }
+    std::int64_t targetW = 0;
+    std::int64_t targetH = 0;
+    if (!tryGetInt(stage.params, "width", targetW) || !tryGetInt(stage.params, "height", targetH)
+        || targetW <= 0 || targetH <= 0) {
+        return 0.0;
+    }
+    std::string probeError;
+    const auto probe = probeVideoStream(inputPath, probeError);
+    if (!probe.has_value() || probe->width <= 0 || probe->height <= 0) {
+        return 0.0;
+    }
+    return std::max(static_cast<double>(targetW) / static_cast<double>(probe->width),
+                    static_cast<double>(targetH) / static_cast<double>(probe->height));
+}
 
 bool pathHasMxrExtension(const std::string& path) {
     if (path.size() < 4) {
@@ -86,7 +119,8 @@ double elapsedMilliseconds(const Clock::time_point start,
 // not only those where the user manually specified a model.
 EnhancementStage VideoProcessor::resolveModelPath(
         const EnhancementStage& stage,
-        std::optional<BackendType> activeBackend) const {
+        std::optional<BackendType> activeBackend,
+        const double requiredScale) const {
     EnhancementStage out = stage;
 
     // Preserve a user-specified model path exactly as provided.
@@ -134,9 +168,26 @@ EnhancementStage VideoProcessor::resolveModelPath(
     }
     if (modelId.empty()) {
         if (activeBackend.has_value()) {
-            if (const auto* preferred = preferredBackendModelForStage(stage.kind, *activeBackend);
-                preferred != nullptr) {
+            // Automatic: the first candidate that is installed; with none
+            // installed, the stage default (the last candidate).
+            const auto candidates =
+                automaticModelCandidates(stage.kind, *activeBackend, requiredScale);
+            const ModelEntry* preferred = candidates.empty() ? nullptr : candidates.back();
+            for (const auto* candidate : candidates) {
+                const auto installed = modelManager_.findModel(candidate->id);
+                if (installed.has_value()
+                    && (!installed->downloadedPath.empty() || !installed->convertedPath.empty())) {
+                    preferred = candidate;
+                    break;
+                }
+            }
+            if (preferred != nullptr) {
                 modelId = preferred->id;
+                if (stage.kind == StageKind::Upscale && requiredScale > 0.0) {
+                    std::cout << "[model] upscale \u2014 automatic choice for a "
+                              << requiredScale << "x enlargement: '" << modelId << "' ("
+                              << preferred->scale << "x model)" << std::endl;
+                }
             } else if (*activeBackend == BackendType::NcnnVulkan) {
                 std::cout << "[model] " << toString(stage.kind)
                           << " — no NCNN-compatible catalog model; stage will use FFmpeg fallback."
@@ -175,6 +226,11 @@ EnhancementStage VideoProcessor::resolveModelPath(
     if (!managed->entry.controlInputBindings.empty()) {
         out.params["model_control_bindings"] =
             serializeControlBindings(managed->entry.controlInputBindings);
+    }
+    // A dial the stage leaves unset runs at the model's own default.
+    for (const auto& [inputName, value] : applyModelDials(managed->entry, out)) {
+        std::cout << "[model] " << modelId << " dial " << inputName << " = " << value
+                  << std::endl;
     }
 
     const bool migraphxActive =
@@ -281,8 +337,52 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
     // Only create and initialise the backend if there are stages that
     // could actually benefit from it.
     std::unique_ptr<IAcceleratorBackend> backend;
+    // Hands the backend back for the next job when it may be kept (declared
+    // after `backend`, so it runs before `backend` is destroyed).
+    bool jobSucceeded = false;
+    std::uint64_t generationAtStart = 0;
+    struct KeepBackendOnExit {
+        const VideoProcessor& self;
+        std::unique_ptr<IAcceleratorBackend>& backend;
+        const bool& succeeded;
+        const std::uint64_t& generation;
+        BackendType type;
+        ~KeepBackendOnExit() {
+            if (!self.keepBackendLoaded_ || !succeeded || !backend) return;
+            std::lock_guard<std::mutex> lock(self.keptBackendMutex_);
+            // releaseBackend() during the job means "free it when done".
+            if (self.releaseGeneration_ != generation || self.keptBackend_) return;
+            self.keptBackend_ = std::move(backend);
+            self.keptBackendType_ = type;
+        }
+    } keepOnExit{*this, backend, jobSucceeded, generationAtStart, job.requestedBackend};
+
     const auto backendSetupStart = Clock::now();
-    if (backendEligibleCount > 0) {
+    if (backendEligibleCount > 0 && keepBackendLoaded_) {
+        std::unique_ptr<IAcceleratorBackend> stale;
+        {
+            std::lock_guard<std::mutex> lock(keptBackendMutex_);
+            generationAtStart = releaseGeneration_;
+            if (keptBackend_ && keptBackendType_ == job.requestedBackend) {
+                backend = std::move(keptBackend_);
+            } else {
+                stale = std::move(keptBackend_);  // another engine: free its GPU memory first
+            }
+        }
+        stale.reset();
+        if (backend) {
+            std::cout << "[backend] reusing loaded " << backend->name()
+                      << " (models already in GPU memory)" << std::endl;
+            if (!job.catalogFilters.empty()) {
+                if (auto* glsl = dynamic_cast<GlslShaderBackend*>(backend.get())) {
+                    glsl->setCatalogFilters(job.catalogFilters);
+                } else if (auto* vs = dynamic_cast<VapourSynthBackend*>(backend.get())) {
+                    vs->setCatalogFilters(job.catalogFilters);
+                }
+            }
+        }
+    }
+    if (backendEligibleCount > 0 && !backend) {
         std::string backendSummary;
         backend = backendManager_.createBackend(job.requestedBackend, backendSummary);
         if (!backend) {
@@ -372,7 +472,8 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
         backend ? std::optional<BackendType>(backend->type()) : std::nullopt;
     const auto modelResolveStart = Clock::now();
     for (const auto& s : ordered) {
-        EnhancementStage rs = resolveModelPath(s, activeBackend);
+        EnhancementStage rs =
+            resolveModelPath(s, activeBackend, requiredUpscaleFactor(s, job.inputPath));
         if (rs.kind == StageKind::Interpolate && !sceneCuts.empty()) {
             rs.params["scene_cut_count"] = static_cast<std::int64_t>(sceneCuts.size());
         }
@@ -529,7 +630,31 @@ bool VideoProcessor::process(const VideoJob& job, std::string& error) const {
 
     if (job.progressCb) job.progressCb(100, 100,
         "Job complete \u2014 output saved to: " + job.outputPath);
+    jobSucceeded = !(job.cancelFlag != nullptr && job.cancelFlag->load());
     return true;
+}
+
+void VideoProcessor::setKeepBackendLoaded(bool keep) {
+    keepBackendLoaded_ = keep;
+    if (!keep) releaseBackend();
+}
+
+void VideoProcessor::releaseBackend() {
+    std::unique_ptr<IAcceleratorBackend> released;
+    {
+        std::lock_guard<std::mutex> lock(keptBackendMutex_);
+        released = std::move(keptBackend_);
+        ++releaseGeneration_;
+    }
+    if (released) {
+        std::cout << "[backend] released " << released->name() << " and its loaded models"
+                  << std::endl;
+    }
+}
+
+bool VideoProcessor::hasLoadedBackend() const {
+    std::lock_guard<std::mutex> lock(keptBackendMutex_);
+    return keptBackend_ != nullptr;
 }
 
 }  // namespace ave
