@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "AMD Video Enhancer (AMD-VE)"
+type: software
+authors:
+  - alias: "Rolaand-Jayz"
+repository-code: "https://github.com/Rolaand-Jayz/AMD-VE"
+license: MIT
+version: "0.1.0-beta.1"
+date-released: "2026-04-13"
+abstract: "Linux-first, AMD-first native C++20 video enhancement application using ROCm, MiGraphX, HIP, Vulkan, and FFmpeg. AI-assisted; experimental beta."
+keywords:
+  - video enhancement
+  - ROCm
+  - MIGraphX
+  - AMD
