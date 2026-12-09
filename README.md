@@ -1,14 +1,12 @@
-# AMD Video Enhancer
+# AMD Video Enhancer (AMD-VE)
 
 > **Linux-first · AMD-first · Experimental beta**
 
-AMD-VE is a native C++ video-enhancement application for AMD GPUs. It combines ROCm, MiGraphX, HIP, Vulkan, and FFmpeg to restore, clean, and upscale video through an AMD-oriented inference and media pipeline.
+AMD-VE is a native C++20 video-enhancement application for AMD GPUs. It combines ROCm, MiGraphX, HIP, Vulkan, and FFmpeg to restore, clean, and upscale video through an AMD-oriented inference and media pipeline. It is built around AMD's stack on purpose rather than CUDA, so that AMD hardware gets a first-class path instead of a fallback.
 
-## Why it matters
+## How this project was built
 
-This project is both an application and a systems-integration case study. When the application exposed performance and integration limits in the underlying inference stack, I investigated MiGraphX itself, implemented GPU-side optimizations, measured them under stated conditions, submitted the work upstream, and integrated a customized MiGraphX toolchain into the application.
-
-The work was AI-assisted, but the engineering responsibility remained human: define the problem, inspect the stack, test hypotheses, benchmark changes, preserve limitations, and verify the result.
+AMD-VE is AI-assisted: the code was written with AI coding assistants, directed by the maintainer (alias Rolaand-Jayz), who set requirements, ran the builds and benchmarks, and drove several rounds of review and fixes (visible in the git history). It is not hand-written code, and nothing here claims it is. The claims in this repository are limited to what the tests, logs, and benchmark files in the repo can show; see [`docs/VALIDATION_AND_EVIDENCE.md`](docs/VALIDATION_AND_EVIDENCE.md).
 
 ## Verified scope
 
@@ -18,17 +16,20 @@ The work was AI-assisted, but the engineering responsibility remained human: def
 - Other backends and package targets are documented by support tier; packaging reach is not proof of universal compatibility
 - Experimental software: not presented as production-ready
 
-## MiGraphX optimization case study
+## MiGraphX optimization work (submitted upstream)
 
-A wavefront-aware pointwise launch-bound change reduced oversized Wave32 PReLU-heavy launches from a `local=1024`-style geometry to `local=128`. On an OpenProteus FP16 workload on gfx1100, the isolated MiGraphX workload measured approximately **11.80 ms → 8.31 ms total** and **11.90 ms → 8.39 ms mean**, roughly a **30% reduction relative to the preceding optimization-series baseline**. This is a workload-specific result, not a claim that MiGraphX as a whole became 30% faster.
+While working on AMD-VE, MiGraphX behaviour limited the app's performance, so the app bundles a customized MiGraphX toolchain and the changes were submitted to the upstream project.
 
-The related upstream work is split across [AMDMIGraphX #4707](https://github.com/ROCm/AMDMIGraphX/pull/4707), [#4708](https://github.com/ROCm/AMDMIGraphX/pull/4708), [#4709](https://github.com/ROCm/AMDMIGraphX/pull/4709), and [#4710](https://github.com/ROCm/AMDMIGraphX/pull/4710), all currently open. The earlier umbrella proposal, [#4668](https://github.com/ROCm/AMDMIGraphX/pull/4668), is closed and was not merged. Read the repository's benchmark provenance before generalizing this result.
+**One measured result, one workload.** A wavefront-aware pointwise launch-bound change reduced oversized Wave32 PReLU-heavy launches from a `local=1024`-style geometry to `local=128`. In the [AMDMIGraphX #4668](https://github.com/ROCm/AMDMIGraphX/pull/4668) description, the isolated perf path (`migraphx-driver perf --migraphx --gpu --enable-offload-copy`) on `gfx1100` measured **11.80 ms to 8.31 ms total** (11.90 ms to 8.39 ms mean), about 30%, against the previous head of the same patch series. The model was `2x_OpenProteus_Compact_i2_70K_fp32.onnx` at FP16, input shape `8x3x192x192`.
 
-## Project lineage
+**Limits of that number.**
 
-AMD-VE established the AMD-first application and lower-level inference-stack work. That led to deeper FSR reverse engineering and eventually Temporal Forge's more formal research and validation process.
+- It is one model, one input shape, one precision, and one GPU architecture. It is not a claim that MiGraphX as a whole became 30% faster.
+- A reviewer on that pull request asked for the work to be split and for performance to be validated against a larger set of models and architectures. That wider validation has not been done.
+- The baseline is the preceding patch in the series, not stock upstream MiGraphX.
+- The MiGraphX tests for that PR were run in a build without rocMLIR, as the PR itself notes.
 
-AMD Video Enhancer is a Linux-first video enhancer that uses ML and AI models to restore, clean, and upscale footage on AMD GPUs. It is intentionally built around AMD's ROCm, MiGraphX, HIP, and Vulkan stack rather than NVIDIA/CUDA, because the whole point of this project is to give AMD hardware a first-class experience instead of treating it like an afterthought.
+**Upstream status** (checked with `gh pr view` on 2026-12-09): #4668 was closed without merging after the reviewer asked for it to be split. The split pull requests, [#4707](https://github.com/ROCm/AMDMIGraphX/pull/4707), [#4708](https://github.com/ROCm/AMDMIGraphX/pull/4708), [#4709](https://github.com/ROCm/AMDMIGraphX/pull/4709), and [#4710](https://github.com/ROCm/AMDMIGraphX/pull/4710), were open and unmerged at that time. None of this work is in upstream MiGraphX yet, which is why the beta packages bundle a custom MiGraphX runtime.
 
 ## Release snapshot
 
@@ -77,25 +78,9 @@ That gap keeps growing because industry habits keep reinforcing themselves. CUDA
 
 MiGraphX is AMD's graph compiler and inference runtime layer inside the ROCm stack. In plain English: it sits in the part of the stack that takes a model graph, lowers it into something AMD GPUs can execute efficiently, and gives applications a path to better inference performance than “just run something generic and hope for the best.”
 
-The problem is that MiGraphX is still almost invisible in public end-user applications. Public, consumer-facing examples are rare enough that many developers have never seen what it looks like in a real app, what kind of performance discipline it enables, or how to build supporting systems around it for model preparation, artifact reuse, runtime validation, and shipping.
+MiGraphX is rarely seen in public end-user applications, so there are few worked examples of model preparation, compiled-artifact reuse, runtime validation, and shipping around it. AMD-VE is a public implementation of that: a video enhancer that treats MiGraphX as its primary backend. This README does not claim nothing similar exists privately; only that few public examples were available to follow.
 
-That lack of public history makes the stack harder to learn, harder to trust, and harder to copy. One of the big reasons this repository matters is that it is a public implementation of a thing very few people ever get to inspect: a real AMD-first video enhancement app that treats MiGraphX as a serious production backend instead of a footnote.
-
-That scarcity also matters for the way people talk about AI. A common dismissal is that AI can only remix patterns from mature, heavily documented ecosystems that already have endless tutorials, examples, and stack-overflowed history behind them. This project pushes against that claim: the MiGraphX side of the stack is sparse enough in public examples that there was no comfortable library of consumer-app patterns to simply copy.
-
-To be careful and honest: this README does **not** claim that nobody anywhere has ever built anything remotely similar in private. What it does say is that, to the best of this project's public view, there was no rich public trail of MiGraphX-powered consumer video-enhancer implementations to follow. The lack of documentation and lack of examples is part of the story, not a footnote.
-
-If you want the blunt version of why that matters beyond this app itself, read [`docs/WHY_THIS_PROJECT_MATTERS.md`](docs/WHY_THIS_PROJECT_MATTERS.md).
-
-## AI-assisted engineering and verification
-
-This project was built with substantial AI assistance, including in an under-documented AMD/ROCm/MiGraphX problem space. That assistance expanded the amount of unfamiliar systems work I could investigate; it did not replace human responsibility for requirements, source inspection, implementation choices, benchmarking, review, and verification.
-
-The work had to operate inside a stack with thin docs, sparse examples, immature edges, packaging problems, runtime-validation problems, and performance questions that did not come with a neat cookbook.
-
-In other words: the AI was not just copying a familiar pattern from a saturated ecosystem. It helped move work forward in an area where the public examples are scarce, the documentation is incomplete, and parts of the surrounding software stack still needed to be pushed, organized, and made more usable. That is an important distinction.
-
-The resulting value is the combination: AI-assisted implementation, independent inspection, measured results, explicit limitations, and iterative remediation.
+For the longer argument, see [`docs/WHY_THIS_PROJECT_MATTERS.md`](docs/WHY_THIS_PROJECT_MATTERS.md).
 
 ## What is in the repo today
 
@@ -103,7 +88,7 @@ This repository currently contains:
 
 - a native **C++20** application core
 - a **CLI** frontend (`ave`)
-- an optional **Qt GUI** frontend (`ave_gui`)
+- an optional **Qt GUI** frontend (`ave_gui`): the Studio window by default (media list, before/after viewer, timeline, export queue), with the original pipeline editor behind `--classic`
 - a deterministic **pipeline planner** for stage ordering
 - a **model manager** that downloads, prepares, compiles, validates, and reuses model artifacts
 - a **MiGraphX-first** inference path
@@ -111,6 +96,7 @@ This repository currently contains:
 - a **Vulkan Compute** fallback path
 - an **NCNN Vulkan** fallback path
 - an **FFmpeg-based** media pipeline and fallback filter path
+- GPU video encoder options (VAAPI and AMF) alongside software encoders, and source-preparation passes (trim, deinterlace, stabilize) done through FFmpeg
 - a packaging toolchain for **portable bundles** and **native Linux packages**
 
 If you want the implementation-level version of that story, read [`docs/GOLD_STANDARD_FOR_IMPLEMENTATION.md`](docs/GOLD_STANDARD_FOR_IMPLEMENTATION.md). That document is the technical reality check. This README is the guided front door.
@@ -309,7 +295,7 @@ The MiGraphX path compiles and runs models with speed-ups that are meant to leav
 
 ## Current project status
 
-- `v0.1.0-beta.1` is the current public GitHub beta prerelease on `main`
+- `v0.1.0-beta.1` (2026-04-13) is the only published release. Studio, the GPU encoder options, dial models, Depth Anything 3 Small, and the MiGraphX speed switches below are on `main` and not in that beta; see [`CHANGELOG.md`](CHANGELOG.md)
 - the primary verified stack is **Arch Linux + Ryzen 7 7800X3D + Radeon RX 7900 GRE**
 - support tiers live in [`docs/SUPPORT_TIERS.md`](docs/SUPPORT_TIERS.md)
 - the current release truth surface lives in [`docs/RELEASE_STATUS.md`](docs/RELEASE_STATUS.md)
@@ -325,6 +311,7 @@ The MiGraphX path compiles and runs models with speed-ups that are meant to leav
 - [`docs/CUSTOM_MODEL_MANIFEST.md`](docs/CUSTOM_MODEL_MANIFEST.md)
 - [`docs/RELEASING.md`](docs/RELEASING.md)
 - [`CHANGELOG.md`](CHANGELOG.md)
+- [`CITATION.cff`](CITATION.cff)
 - [`SECURITY.md`](SECURITY.md)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
@@ -335,4 +322,4 @@ The MiGraphX path compiles and runs models with speed-ups that are meant to leav
 
 ## Bottom line
 
-This project is trying to do two things at once: build a useful AMD-first AI video enhancer, and make the path visible enough that other people can learn from it instead of treating the whole ROCm/MiGraphX side of the world like a black box. If you care about restoration, upscaling, AMD GPU compute, open implementation details, or the sheer chaos-energy of a zero-knowledge vibe-coded systems project actually becoming real software, you are in the right repo.
+AMD-VE aims to be a useful AMD-first AI video enhancer, and to keep its ROCm/MiGraphX integration visible enough to learn from. It is experimental beta software: verified on one reference system, with limits documented in [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
