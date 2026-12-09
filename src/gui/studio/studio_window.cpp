@@ -2311,6 +2311,7 @@ void StudioWindow::probeEngines() {
     // Renders wait until it is done (a few seconds after start): the probe
     // and a render's engine start-up both set up the GPU runtime.
     engineProbeRunning_ = true;
+    engineProbeThreadRunning_ = true;
     // The probe starts external tools; if one of them hangs, renders start
     // without its answer instead of staying queued.
     QTimer::singleShot(20000, this, [this]() {
@@ -2325,6 +2326,7 @@ void StudioWindow::probeEngines() {
         const auto infos = manager.probeBackends();
         QMetaObject::invokeMethod(qApp, [self, infos]() {
             if (!self) return;
+            self->engineProbeThreadRunning_ = false;
             self->engineProbeRunning_ = false;
             // Whatever happens below, queued renders may start afterwards.
             struct StartQueued {
@@ -2334,7 +2336,9 @@ void StudioWindow::probeEngines() {
             auto* model = qobject_cast<QStandardItemModel*>(self->engineCombo_->model());
             if (model == nullptr) return;
             bool currentUnavailable = false;
+            std::vector<ave::BackendType> unavailableEngines;
             for (const auto& info : infos) {
+                if (!info.available) unavailableEngines.push_back(info.type);
                 if (info.type == ave::BackendType::MiGraphX) {
                     self->panel_->setMigraphxAvailable(info.available);
                 }
@@ -2356,33 +2360,50 @@ void StudioWindow::probeEngines() {
             if (currentUnavailable) {
                 self->log(tr("The %1 engine is not available on this system; using Auto.")
                               .arg(self->engineCombo_->currentText()));
-                const ave::BackendType unavailable = self->currentEngine();
                 // Not saved as the preference: the engine may be back later.
                 const QSignalBlocker block(self->engineCombo_);
                 self->engineCombo_->setCurrentIndex(0);
                 self->refreshEngineHints();
-                // Renders queued in the meantime asked for that engine.
-                self->retargetQueuedToAuto(unavailable);
             }
+            // Renders queued in the meantime may have asked for any engine
+            // that turned out unavailable, not only the one now selected.
+            self->retargetQueuedToAuto(unavailableEngines);
         }, Qt::QueuedConnection);
     }).detach();
 }
 
-void StudioWindow::retargetQueuedToAuto(ave::BackendType from) {
-    const auto retarget = [this, from](RenderTask& task, const ClipSettings& s,
-                                       const QString& clipId) {
-        if (task.job.requestedBackend != from) return;
+void StudioWindow::retargetQueuedToAuto(const std::vector<ave::BackendType>& from) {
+    const auto asked = [&from](ave::BackendType type) {
+        return std::find(from.begin(), from.end(), type) != from.end();
+    };
+    // Returns whether the task was changed.
+    const auto retarget = [this, &asked](RenderTask& task, const ClipSettings& s,
+                                         const QString& clipId) {
+        if (!asked(task.job.requestedBackend)) return false;
         task.job.requestedBackend = ave::BackendType::Auto;
         // Which stages are built depends on the engine (see buildStages).
         if (const Clip* clip = clipById(clipId)) {
             task.job.requestedStages = buildStages(s, clip->info, false);
         }
+        return true;
     };
+    int changed = 0;
+    bool previewChanged = false;
     for (auto& p : previews_) {
-        if (p.status == ItemStatus::Queued) retarget(p.task, p.settings, p.clipId);
+        if (p.status != ItemStatus::Queued || !retarget(p.task, p.settings, p.clipId)) continue;
+        if (const Clip* clip = clipById(p.clipId)) {
+            p.summary = summarize(p.settings, clip->info, false);
+        }
+        previewChanged = true;
+        ++changed;
     }
     for (auto& e : exports_) {
-        if (e.status == ItemStatus::Queued) retarget(e.task, e.settings, e.clipId);
+        if (e.status == ItemStatus::Queued && retarget(e.task, e.settings, e.clipId)) ++changed;
+    }
+    if (previewChanged) refreshPreviewTable();
+    if (changed > 0) {
+        log(tr("%1 queued render(s) asked for an engine that is not available on this system; "
+               "they use Auto instead.").arg(changed));
     }
 }
 
@@ -2518,7 +2539,7 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
     saveSession();
     appSettings_.save();
     closeWaiting_ = true;
-    if (engineProbeRunning_) {
+    if (engineProbeThreadRunning_) {
         // Right after start: let the engine probe finish instead of ending
         // the process while it is inside the GPU runtime.
         QEventLoop loop;
@@ -2526,7 +2547,7 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
         QElapsedTimer waited;
         waited.start();
         connect(&poll, &QTimer::timeout, &loop, [this, &loop, &waited]() {
-            if (!engineProbeRunning_ || waited.elapsed() > 15000) loop.quit();
+            if (!engineProbeThreadRunning_ || waited.elapsed() > 15000) loop.quit();
         });
         poll.start(100);
         setEnabled(false);

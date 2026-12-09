@@ -2226,6 +2226,7 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
     // failure is there). What decides how a failure is handled is looked for
     // in every line as it arrives, so none of it depends on what is kept.
     constexpr std::size_t kKeptOutputBytes = 16384;
+    constexpr std::size_t kKeptLineBytes = 4096;
     bool sawPassingCondition = false;  // disk full or GPU memory taken: not the model's fault
     bool sawSimplifyAlgebraCrash = false;
     bool sawOutOfMemory = false;
@@ -2282,7 +2283,10 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
                             firstErrorLine = line.substr(pos);
                         }
                     }
-                    capturedOutput.append(line);
+                    // One very long line must not push every earlier line out
+                    // of the kept tail: keep its end only.
+                    capturedOutput.append(
+                        line, line.size() > kKeptLineBytes ? line.size() - kKeptLineBytes : 0);
                     capturedOutput.push_back('\n');
                     if (capturedOutput.size() > 2 * kKeptOutputBytes) {
                         // Drop the oldest lines, back to a line start.
@@ -2325,7 +2329,11 @@ bool compileWithMigraphxDriver(const std::filesystem::path& onnxPath,
         // status: 0 to 255, where 128 + N means the command died of signal N.
         rawRc = compileExit.load();
         exitCode = rawRc;
+#ifdef _WIN32
+        signalNum = 0;  // no shell signal convention: the code is the program's own
+#else
         signalNum = (rawRc > 128 && rawRc <= 128 + 64) ? rawRc - 128 : 0;
+#endif
 
         const bool alreadyDisabled =
             std::getenv("MIGRAPHX_DISABLE_PASSES") != nullptr ||

@@ -30,6 +30,13 @@
 #endif
 #ifdef __linux__
 #  include <sys/prctl.h>
+// close_range() is in glibc from 2.34. A preprocessor condition has to be
+// valid on every libc, so the glibc version is tested in its own #if.
+#  ifdef __GLIBC__
+#    if __GLIBC_PREREQ(2, 34)
+#      define AVE_FFMPEG_RUNNER_HAS_CLOSE_RANGE 1
+#    endif
+#  endif
 #endif
 
 #include "ave/backend.hpp"
@@ -345,12 +352,24 @@ bool startPipedCommand(const std::string& command, PipedCommand& child) {
         if (fds[0] != STDOUT_FILENO) {
             ::close(fds[0]);
         }
-#if defined(__linux__) && defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
         // Nothing else this process has open belongs in the command. A pipe
         // to another encoder, left open here, would keep that encoder from
         // seeing its input end until this command exits.
-        (void)::close_range(3, ~0U, 0);
+        bool closedAll = false;
+#ifdef AVE_FFMPEG_RUNNER_HAS_CLOSE_RANGE
+        closedAll = ::close_range(3, ~0U, 0) == 0;
 #endif
+        if (!closedAll) {
+            // No close_range (older libc or kernel): close the descriptors
+            // one by one, up to a bounded number. Only async-signal-safe calls.
+            long limit = ::sysconf(_SC_OPEN_MAX);
+            if (limit < 0 || limit > 4096) {
+                limit = 4096;
+            }
+            for (int fd = 3; fd < limit; ++fd) {
+                ::close(fd);
+            }
+        }
         ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
         ::_exit(127);
     }
