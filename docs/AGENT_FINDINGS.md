@@ -1,5 +1,7 @@
 # Agent Findings
 
+> **Historical snapshot.** This is an earlier AI-assisted review of the repository. The file and line references below were taken before later work on `main` (the MiGraphX backend, FFmpeg runner, and model manager have changed substantially since), and some findings may already be addressed. Re-check against the current code before acting on any item. For the current state, read [`GOLD_STANDARD_FOR_IMPLEMENTATION.md`](./GOLD_STANDARD_FOR_IMPLEMENTATION.md).
+
 This document summarizes the parallel agent reviews for app-level throughput, MiGraphX integration, and MiOpen configuration in this repo.
 
 ## App-wide Pipeline

@@ -33,7 +33,7 @@ This is not just another app repo asking for bug fixes.
 
 This project lives in a part of the software world where public examples are still thin: AMD-first consumer-facing video enhancement, ROCm-heavy deployment, and especially MiGraphX used as a serious application backend. That scarcity matters technically, because there are fewer examples to learn from. It also matters strategically, because this repo pushes directly against the comforting claim that AI can only copy from mature, over-documented ecosystems.
 
-To be precise: this document is **not** claiming nobody has ever built anything similar in private. It is saying that, from the public side, there has not been a rich trail of MiGraphX-powered consumer video-enhancer projects to imitate. A zero-knowledge vibe coder and AI still managed to push a real implementation into existence in that under-documented territory.
+To be precise: this document is **not** claiming nobody has ever built anything similar in private. It is saying that, from the public side, there has not been a rich trail of MiGraphX-powered consumer video-enhancer projects to imitate. AI-assisted work, directed by the maintainer, still produced a real implementation in that under-documented territory.
 
 That should matter to contributors for two reasons:
 

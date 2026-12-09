@@ -46,7 +46,7 @@ This project exists as a counterexample to that assumption.
 
 ## The part that should make people uncomfortable
 
-The app is not just AI-assisted in a vague sense. It is a real repository, with real code, real packaging machinery, real tests, real runtime logic, real docs, and real implementation tradeoffs, pushed forward by a zero-knowledge vibe coder using AI in a part of the software world that does not have a comfortable public cookbook.
+The app is not just AI-assisted in a vague sense. It is a real repository, with real code, real packaging machinery, real tests, real runtime logic, real docs, and real implementation tradeoffs, built with AI assistance, directed by the maintainer (alias Rolaand-Jayz), in a part of the software world that does not have a comfortable public cookbook.
 
 That does **not** prove humans are unnecessary.
 

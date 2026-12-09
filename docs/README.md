@@ -19,7 +19,8 @@ This folder is where the repository explains itself in long form. If the root [`
 | [`PACKAGING.md`](./PACKAGING.md) | portable bundles, native packages, bundled runtimes, and release payload layout |
 | [`RELEASING.md`](./RELEASING.md) | release process and shipping workflow |
 | [`migraphx_debugging_playbook.md`](./migraphx_debugging_playbook.md) | systematic debugging for ROCm, MiGraphX, Vulkan, FFmpeg, and interop problems |
-| [`AGENT_FINDINGS.md`](./AGENT_FINDINGS.md) | repository findings and internal analysis notes |
+| [`AGENT_FINDINGS.md`](./AGENT_FINDINGS.md) | a historical, AI-assisted review snapshot (line references are stale) |
+| [`PARITY_PLAN.md`](./PARITY_PLAN.md) | near-term cleanup and implementation priorities |
 
 ## Best reading order for humans
 
