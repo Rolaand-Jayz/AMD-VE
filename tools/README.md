@@ -18,6 +18,8 @@ This folder contains the helper scripts and small utilities that make the reposi
 | `bench_upscale_pair.sh` | run the paired benchmark snapshot used by the docs |
 | `create_benchmark_clip.sh` | generate benchmark media input |
 | `benchmark_model_matrix.py` / `benchmark_compiled_migraphx.py` | scripted benchmark helpers |
+| `da3_export/export_da3_small_onnx.py` | export Depth Anything 3 Small from the official weights to the static single-view ONNX the `depth-anything-3-small` catalog entry expects (apply `da3_export/da3_onnx_export.patch` to the DA3 checkout first) |
+| `dial_models/export_dial_models.py` | export the restoration models whose strength is a model input (Real-ESRGAN general x4, MM-RealSR x4, FFDNet, DRUNet, FBCNN) from their official weights to the ONNX files the `*-dial` catalog entries expect |
 
 ## The custom ROCm / MiGraphX story lives here
 

@@ -19,6 +19,7 @@
 
 #include "ave/filter_catalog.hpp"
 #include "ave/frame_io.hpp"
+#include "ave/encoder_args.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/process_progress.hpp"
 #include "ave/stage.hpp"
@@ -348,15 +349,18 @@ void appendEncodeArgs(std::ostringstream& cmd,
     cmd << "-i " << process_observer::quoteShellArg(audioInputVideo) << ' '
         << "-map 0:v:0 -map 1:a? ";
     if (opts.directOutputEncode) {
-        cmd << "-c:v " << opts.outputCodec << ' '
-            << "-crf " << opts.outputCrf << ' '
-            << "-preset " << opts.outputPreset << ' ';
-        if (!opts.outputProfile.empty()) {
-            cmd << "-profile:v " << opts.outputProfile << ' ';
+        EncoderRequest request;
+        request.codec = opts.outputCodec;
+        request.crf = opts.outputCrf;
+        request.preset = opts.outputPreset;
+        request.profile = opts.outputProfile;
+        request.threads = opts.outputThreads;
+        const EncoderArgs encoder = buildEncoderArgs(request);
+        cmd << joinShellArgs(encoder.global);
+        if (!encoder.pixelFilters.empty()) {
+            cmd << "-vf " << process_observer::quoteShellArg(encoder.pixelFilters) << ' ';
         }
-        if (opts.outputThreads > 0) {
-            cmd << "-threads " << opts.outputThreads << ' ';
-        }
+        cmd << joinShellArgs(encoder.codec);
     } else {
         cmd << "-c:v libx264 -crf 0 -preset ultrafast ";
     }

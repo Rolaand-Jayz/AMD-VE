@@ -97,6 +97,9 @@ bool parseVideoStreamProbeOutput(const std::string& ffprobeOutput,
     if (!probe.frameCount.has_value()) {
         parseFrameCountField("nb_read_frames");
     }
+    if (!probe.frameCount.has_value()) {
+        parseFrameCountField("nb_read_packets");
+    }
     if (const auto it = values.find("duration"); it != values.end()) {
         try {
             if (!it->second.empty() && it->second != "N/A") {
@@ -116,22 +119,36 @@ bool parseVideoStreamProbeOutput(const std::string& ffprobeOutput,
 
 std::optional<VideoStreamProbe> probeVideoStream(const std::string& inputPath,
                                                  std::string& error) {
-    const std::string cmd =
-        "ffprobe -v error -count_frames -select_streams v:0 "
-        "-show_entries stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames:format=duration "
-        "-of default=noprint_wrappers=1:nokey=0 "
-        + process_observer::quoteShellArg(inputPath);
+    // Read the frame count from the container header. Only when the header
+    // has none (MKV, WebM, some streams) count packets, which demuxes the file
+    // without decoding it: -count_frames decodes every frame and takes seconds
+    // per minute of video, on every stage.
+    auto run = [&](const char* countFlag, std::string& err) -> std::optional<VideoStreamProbe> {
+        const std::string cmd =
+            std::string("ffprobe -v error ") + countFlag + "-select_streams v:0 "
+            "-show_entries stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,nb_read_packets:format=duration "
+            "-of default=noprint_wrappers=1:nokey=0 "
+            + process_observer::quoteShellArg(inputPath);
+        int exitCode = 0;
+        const auto output = process_observer::captureCommandStdout(cmd, exitCode);
+        if (!output.has_value() || exitCode != 0) {
+            err = "ffprobe failed while inspecting input video.";
+            return std::nullopt;
+        }
+        VideoStreamProbe probe;
+        if (!parseVideoStreamProbeOutput(*output, probe, err)) {
+            return std::nullopt;
+        }
+        return probe;
+    };
 
-    int exitCode = 0;
-    const auto output = process_observer::captureCommandStdout(cmd, exitCode);
-    if (!output.has_value() || exitCode != 0) {
-        error = "ffprobe failed while inspecting input video.";
-        return std::nullopt;
-    }
-
-    VideoStreamProbe probe;
-    if (!parseVideoStreamProbeOutput(*output, probe, error)) {
-        return std::nullopt;
+    auto probe = run("", error);
+    if (probe.has_value() && !probe->frameCount.has_value()) {
+        std::string countError;
+        auto counted = run("-count_packets ", countError);
+        if (counted.has_value()) {
+            probe = std::move(counted);
+        }
     }
     return probe;
 }

@@ -54,6 +54,18 @@ void ToggleSwitch::setThumbPosition(float pos) {
     update();
 }
 
+// setChecked() with signals blocked (e.g. under QSignalBlocker while a form
+// is being loaded) never emits toggled(), so the thumb would stay where it
+// was. Snap it to the new state in that case.
+void ToggleSwitch::checkStateSet() {
+    QAbstractButton::checkStateSet();
+    if (signalsBlocked()) {
+        anim_->stop();
+        thumbPos_ = isChecked() ? 1.0f : 0.0f;
+        update();
+    }
+}
+
 void ToggleSwitch::updateAnimation() {
     if (anim_->state() == QAbstractAnimation::Running) { anim_->stop(); }
     anim_->setStartValue(thumbPos_);

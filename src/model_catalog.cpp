@@ -1,5 +1,7 @@
 #include "ave/model_catalog.hpp"
 
+#include "ave/stage.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -64,6 +66,21 @@ const BuiltinFamilyInfo* builtinFamilyInfoForId(const std::string& modelId) {
         return nullptr;
     }
     return &it->second;
+}
+
+// Attaches strength dials to a catalog entry and binds each dial's input
+// tensor to its stage parameter.
+ModelEntry withDials(ModelEntry entry,
+                     std::vector<StageKind> capabilities,
+                     std::vector<ModelDial> dials) {
+    entry.capabilities = std::move(capabilities);
+    entry.supportsFusedExecution = entry.capabilities.size() > 1;
+    entry.supportsSelectiveCapabilities = entry.capabilities.size() > 1;
+    for (const auto& dial : dials) {
+        entry.controlInputBindings[dial.inputName] = toString(dial.scope) + "." + dial.param;
+    }
+    entry.dials = std::move(dials);
+    return entry;
 }
 
 }  // namespace
@@ -132,6 +149,30 @@ static const std::vector<ModelEntry> kCatalog = {
         /* minVram     */ 2048
     },
 
+    withDials(
+        {
+            /* id          */ "fbcnn-color-dial",
+            /* displayName */ "FBCNN (compression artifact removal, adjustable strength)",
+            /* stage       */ StageKind::RestoreCompression,
+            /* format      */ ModelFormat::Onnx,
+            /* precision   */ ModelPrecision::Fp32,
+            /* scale       */ 1,
+            /* fpsMul      */ 1.0,
+            // No download: exported from the authors' weights by
+            // tools/dial_models/export_dial_models.py.
+            /* downloadUrl */ "",
+            /* filename    */ "fbcnn-color-dial.onnx",
+            /* dlUrlAux    */ "",
+            /* filenameAux */ "",
+            /* description */ "FBCNN (Apache-2.0): JPEG/codec block and ringing removal at the source size. The strength dial is the model's own quality-factor input: low keeps detail, high cleans harder. Exported locally with tools/dial_models/export_dial_models.py.",
+            /* isDefault   */ false,
+            /* minVram     */ 2048
+        },
+        {StageKind::RestoreCompression},
+        {
+            {"restore_compression_strength", StageKind::RestoreCompression, "strength", "Strength",
+             "How hard compression damage is cleaned; higher removes more blocking and ringing but also more fine detail.", 0.5}
+        }),
     // ════════════════════════════════════════════════════════════
     // Artifact Removal (blocking, ringing, banding)
     // ════════════════════════════════════════════════════════════
@@ -220,6 +261,54 @@ static const std::vector<ModelEntry> kCatalog = {
         /* minVram     */ 2048
     },
 
+    withDials(
+        {
+            /* id          */ "ffdnet-color-dial",
+            /* displayName */ "FFDNet (fast denoise, adjustable strength)",
+            /* stage       */ StageKind::Denoise,
+            /* format      */ ModelFormat::Onnx,
+            /* precision   */ ModelPrecision::Fp32,
+            /* scale       */ 1,
+            /* fpsMul      */ 1.0,
+            // No download: exported from the authors' weights by
+            // tools/dial_models/export_dial_models.py.
+            /* downloadUrl */ "",
+            /* filename    */ "ffdnet-color-dial.onnx",
+            /* dlUrlAux    */ "",
+            /* filenameAux */ "",
+            /* description */ "FFDNet (MIT): small, fast denoiser at the source size. The strength dial is the model's own noise-level input (0 to sigma 50). Exported locally with tools/dial_models/export_dial_models.py.",
+            /* isDefault   */ false,
+            /* minVram     */ 512
+        },
+        {StageKind::Denoise},
+        {
+            {"denoise_strength", StageKind::Denoise, "strength", "Strength",
+             "Noise level the model removes; set it to match the footage, since too high smooths away texture.", 0.3}
+        }),
+    withDials(
+        {
+            /* id          */ "drunet-color-dial",
+            /* displayName */ "DRUNet (high-quality denoise, adjustable strength)",
+            /* stage       */ StageKind::Denoise,
+            /* format      */ ModelFormat::Onnx,
+            /* precision   */ ModelPrecision::Fp32,
+            /* scale       */ 1,
+            /* fpsMul      */ 1.0,
+            // No download: exported from the authors' weights by
+            // tools/dial_models/export_dial_models.py.
+            /* downloadUrl */ "",
+            /* filename    */ "drunet-color-dial.onnx",
+            /* dlUrlAux    */ "",
+            /* filenameAux */ "",
+            /* description */ "DRUNet (MIT): large denoiser at the source size, cleaner than FFDNet and slower. The strength dial is the model's own noise-level input (0 to sigma 50). Exported locally with tools/dial_models/export_dial_models.py.",
+            /* isDefault   */ false,
+            /* minVram     */ 2048
+        },
+        {StageKind::Denoise},
+        {
+            {"denoise_strength", StageKind::Denoise, "strength", "Strength",
+             "Noise level the model removes; set it to match the footage, since too high smooths away texture.", 0.3}
+        }),
     // ════════════════════════════════════════════════════════════
     // Deblur
     // ════════════════════════════════════════════════════════════
@@ -676,6 +765,56 @@ static const std::vector<ModelEntry> kCatalog = {
         /* minVram     */ 512
     },
 
+    withDials(
+        {
+            /* id          */ "realesr-general-x4v3-dial",
+            /* displayName */ "Real-ESRGAN General x4 v3 (adjustable denoise)",
+            /* stage       */ StageKind::Upscale,
+            /* format      */ ModelFormat::Onnx,
+            /* precision   */ ModelPrecision::Fp32,
+            /* scale       */ 4,
+            /* fpsMul      */ 1.0,
+            // No download: exported from the authors' weights by
+            // tools/dial_models/export_dial_models.py.
+            /* downloadUrl */ "",
+            /* filename    */ "realesr-general-x4v3-dial.onnx",
+            /* dlUrlAux    */ "",
+            /* filenameAux */ "",
+            /* description */ "Real-ESRGAN general x4 v3 (BSD-3-Clause): compact 4x upscaler. The denoise dial blends the authors' two weight sets inside one model: 0 keeps noise and grain, 1 removes the most. Exported locally with tools/dial_models/export_dial_models.py.",
+            /* isDefault   */ false,
+            /* minVram     */ 1024
+        },
+        {StageKind::Upscale, StageKind::Denoise},
+        {
+            {"denoise_strength", StageKind::Denoise, "strength", "Denoise",
+             "How much noise the upscaler removes: 0 keeps grain and texture, 100 gives the cleanest, smoothest result.", 0.5}
+        }),
+    withDials(
+        {
+            /* id          */ "mm-realsr-x4-dial",
+            /* displayName */ "MM-RealSR x4 (adjustable denoise and deblur)",
+            /* stage       */ StageKind::Upscale,
+            /* format      */ ModelFormat::Onnx,
+            /* precision   */ ModelPrecision::Fp32,
+            /* scale       */ 4,
+            /* fpsMul      */ 1.0,
+            // No download: exported from the authors' weights by
+            // tools/dial_models/export_dial_models.py.
+            /* downloadUrl */ "",
+            /* filename    */ "mm-realsr-x4-dial.onnx",
+            /* dlUrlAux    */ "",
+            /* filenameAux */ "",
+            /* description */ "MM-RealSR (BSD-3-Clause): heavy 4x upscaler with two independent restoration dials read by the network itself, one for noise and one for blur. Slow. Exported locally with tools/dial_models/export_dial_models.py.",
+            /* isDefault   */ false,
+            /* minVram     */ 4096
+        },
+        {StageKind::Upscale, StageKind::Denoise, StageKind::Deblur},
+        {
+            {"denoise_strength", StageKind::Denoise, "strength", "Denoise",
+             "How much noise the upscaler removes.", 0.5},
+            {"deblur_strength", StageKind::Deblur, "strength", "Deblur",
+             "How strongly the upscaler sharpens soft or blurry footage.", 0.5}
+        }),
     // ════════════════════════════════════════════════════════════
     // Sharpen
     // ════════════════════════════════════════════════════════════
@@ -821,6 +960,55 @@ static const std::vector<ModelEntry> kCatalog = {
         /* archiveSubPathAux */ "",
         /* migraphxCompileWidth */ 0,
         /* migraphxCompileHeight */ 0
+    },
+    {
+        /* id          */ "depth-anything-3-mono-large",
+        /* displayName */ "Depth Anything 3 Mono Large (2D -> 3D depth, ONNX, best quality)",
+        /* stage       */ StageKind::Stereo3D,
+        /* format      */ ModelFormat::Onnx,
+        /* precision   */ ModelPrecision::Fp16,
+        /* scale       */ 1,
+        /* fpsMul      */ 1.0,
+        // Community export of depth-anything/DA3MONO-LARGE (Apache-2.0). The
+        // single-resolution graph is used because MiGraphX cannot parse the
+        // multi-resolution build's If-based size dispatch. The output is
+        // already disparity (near = high) with the sky head composited.
+        /* downloadUrl */ "https://huggingface.co/Jens-Duttke/Depth-Anything-3-MONO-ONNX/resolve/main/coreml/da-v3-mono-large_fp16_opset21_1036_coreml.onnx",
+        /* filename    */ "depth-anything-3-mono-large-1036.onnx",
+        /* dlUrlAux    */ "",
+        /* filenameAux */ "",
+        /* description */ "Depth Anything 3 Mono Large (Apache-2.0). Most accurate depth in the catalog, with clean sky separation; runs at a fixed 1036x1036 and is several times slower than Depth Anything V2 Small.",
+        /* isDefault   */ false,
+        /* minVram     */ 4096,
+        /* archiveSubPath */ "",
+        /* archiveSubPathAux */ "",
+        /* migraphxCompileWidth */ 1036,
+        /* migraphxCompileHeight */ 1036
+    },
+    {
+        /* id          */ "depth-anything-3-small",
+        /* displayName */ "Depth Anything 3 Small (2D -> 3D depth, ONNX, locally exported)",
+        /* stage       */ StageKind::Stereo3D,
+        /* format      */ ModelFormat::Onnx,
+        /* precision   */ ModelPrecision::Fp32,
+        /* scale       */ 1,
+        /* fpsMul      */ 1.0,
+        // depth-anything/DA3-SMALL (Apache-2.0). The published ONNX builds are
+        // any-view graphs MiGraphX cannot parse, so there is no download: the
+        // file is produced from the official weights by
+        // tools/da3_export/export_da3_small_onnx.py as a static single-view
+        // graph whose output is disparity (1 / depth, near = high).
+        /* downloadUrl */ "",
+        /* filename    */ "depth-anything-3-small-392x700.onnx",
+        /* dlUrlAux    */ "",
+        /* filenameAux */ "",
+        /* description */ "Depth Anything 3 Small (Apache-2.0), exported locally with tools/da3_export/export_da3_small_onnx.py. Newer than Depth Anything V2 Small at a similar size; runs at a fixed 700x392 (16:9).",
+        /* isDefault   */ false,
+        /* minVram     */ 2048,
+        /* archiveSubPath */ "",
+        /* archiveSubPathAux */ "",
+        /* migraphxCompileWidth */ 700,
+        /* migraphxCompileHeight */ 392
     },
 
     // ════════════════════════════════════════════════════════════
@@ -1062,6 +1250,36 @@ bool modelCanFuseRequestedCapabilities(const ModelEntry& entry,
     return requested.size() == capabilities.size();
 }
 
+std::string modelDialParamKey(const ModelDial& dial) {
+    return scopedStageParamKey(dial.scope, dial.param);
+}
+
+std::vector<std::pair<std::string, double>> applyModelDials(const ModelEntry& entry,
+                                                           EnhancementStage& stage) {
+    std::vector<std::pair<std::string, double>> applied;
+    for (const auto& dial : entry.dials) {
+        double value = 0.0;
+        if (!tryGetDouble(stage, dial.scope, dial.param, value)) {
+            value = dial.defaultValue;
+        }
+        value = std::clamp(value, 0.0, 1.0);
+        stage.params[modelDialParamKey(dial)] = value;
+        applied.emplace_back(dial.inputName, value);
+    }
+    return applied;
+}
+
+const ModelDial* modelDialFor(const ModelEntry& entry,
+                              const StageKind scope,
+                              const std::string& param) {
+    for (const auto& dial : entry.dials) {
+        if (dial.scope == scope && dial.param == param) {
+            return &dial;
+        }
+    }
+    return nullptr;
+}
+
 bool modelLooksAnimationFocused(const ModelEntry& entry) {
     auto containsKeyword = [](const std::string& haystack,
                               const char* needle) {
@@ -1138,6 +1356,54 @@ const ModelEntry* preferredBackendModelForStage(const StageKind stage,
     }
 
     return nullptr;
+}
+
+std::vector<const ModelEntry*> automaticModelCandidates(const StageKind stage,
+                                                        const BackendType backend,
+                                                        const double requiredScale) {
+    std::vector<const ModelEntry*> candidates;
+    const auto add = [&candidates](const ModelEntry* entry) {
+        if (entry != nullptr
+            && std::find(candidates.begin(), candidates.end(), entry) == candidates.end()) {
+            candidates.push_back(entry);
+        }
+    };
+
+    if (stage == StageKind::Upscale && requiredScale > 0.0) {
+        const auto entries = catalogEntriesForStage(stage);
+        const auto usable = [backend](const ModelEntry& entry) {
+            // Dial models need their strengths chosen; automatic leaves them
+            // to an explicit pick.
+            return modelSupportsBackend(entry, backend)
+                && !modelLooksAnimationFocused(entry)
+                && entry.dials.empty();
+        };
+        // A 2.02x job (1080p to a slightly wider 4K) still counts as 2x.
+        constexpr double kScaleTolerance = 0.05;
+        int coveringScale = 0;
+        for (const auto* entry : entries) {
+            if (entry == nullptr || !usable(*entry)) {
+                continue;
+            }
+            if (static_cast<double>(entry->scale) + kScaleTolerance >= requiredScale
+                && (coveringScale == 0 || entry->scale < coveringScale)) {
+                coveringScale = entry->scale;
+            }
+        }
+        if (coveringScale > 0) {
+            for (const bool wantDefault : {true, false}) {
+                for (const auto* entry : entries) {
+                    if (entry != nullptr && usable(*entry) && entry->scale == coveringScale
+                        && entry->isDefault == wantDefault) {
+                        add(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    add(preferredBackendModelForStage(stage, backend));
+    return candidates;
 }
 
 }  // namespace ave

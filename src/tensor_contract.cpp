@@ -28,6 +28,7 @@ std::string toString(TensorDtype dtype) {
         case TensorDtype::Fp16:          return "fp16";
         case TensorDtype::Bf16:          return "bf16";
         case TensorDtype::Int8:          return "int8";
+        case TensorDtype::Uint8:         return "uint8";
         case TensorDtype::Fp8E4M3FNUZ:   return "fp8e4m3fnuz";
         case TensorDtype::Unknown:       return "Unknown";
     }
