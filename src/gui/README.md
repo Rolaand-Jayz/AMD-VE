@@ -7,7 +7,8 @@ This folder contains the optional Qt desktop frontend for AMD Video Enhancer. Th
 | File | Purpose |
 | --- | --- |
 | `main_gui.cpp` | GUI entrypoint that starts the Qt application |
-| `main_window.cpp` / `main_window.hpp` | main application window, top-level workflow wiring, and user-facing actions |
+| `studio/` | the Studio window, the default GUI: media list, compare viewer, timeline, control panel, and export task runner |
+| `main_window.cpp` / `main_window.hpp` | the original pipeline-editor window, opened with `ave_gui --classic` |
 | `filter_browser.cpp` / `filter_browser.hpp` | browsing and selecting filters/stages in a user-friendly way |
 | `model_manager_dialog.cpp` / `model_manager_dialog.hpp` | model download/manage UI |
 | `settings_dialog.cpp` / `settings_dialog.hpp` | persisted app settings, preferences, and runtime options |

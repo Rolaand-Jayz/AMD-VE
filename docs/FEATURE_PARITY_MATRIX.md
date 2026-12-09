@@ -43,7 +43,9 @@ Current implementation status for the AMD C++ video enhancement pipeline.
 | Capability | Status | Notes |
 | --- | --- | --- |
 | CLI workflow | Implemented | `ave` target |
-| Qt GUI | Implemented | `ave_gui` target when Qt6 is available |
+| Qt GUI | Implemented | `ave_gui` target when Qt6 is available; Studio window by default, original editor via `--classic` (on `main`, after `v0.1.0-beta.1`) |
+| GPU encoders | Implemented | VAAPI and AMF encoder arguments in `encoder_args` (on `main`, after `v0.1.0-beta.1`) |
+| Source preparation | Implemented | trim, deinterlace, and stabilize passes in `source_prep` (on `main`, after `v0.1.0-beta.1`) |
 | Settings persistence | Implemented | INI-backed app settings |
 | Profile save/load | Implemented | JSON profile support in the GUI |
 | Subsystem regression tests | Implemented | planner, tensor, runtime diagnostics/paths, model-manager profile, video probe, process, frame I/O, FFmpeg runner, job, telemetry, MiGraphX backend, and interop executables are all present in the tree |
